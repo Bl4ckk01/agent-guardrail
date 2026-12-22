@@ -1,16 +1,11 @@
 #!/usr/bin/env python3
 """Claude Code hook entry point (wrapper around guardrail_hook.py)."""
 
-from __future__ import annotations
-
-import sys
-from pathlib import Path
-
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+import hook_launcher  # noqa: F401,I001 - first on purpose: it moves this folder to the end of sys.path
 
 import json
+import sys
+
 import guardrail_hook
 
 
@@ -34,5 +29,5 @@ def run_guardrail(payload_str: str) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(guardrail_hook.main(["hook", "--host", "claude"]))
+    sys.exit(hook_launcher.main(["--host", "claude"]))
 

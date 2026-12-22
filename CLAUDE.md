@@ -56,7 +56,7 @@ Once activated:
 - `/guardrail reload`: Dynamically reload `policy.yaml` rules without restarting the session.
 - `/guardrail check <cmd>`: Dry-run evaluate `<cmd>` (verdict, risk score, preview) without running it.
 - `/guardrail why`: Explain the most recent blocked or confirmation-required action from the audit log.
-- `/guardrail doctor`: Run unified diagnostics (policy, audit hash chain, skill sync, daemons).
+- `/guardrail doctor [--fix]`: Run unified diagnostics (policy, hooks, audit hash chain, skill sync, daemons); `--fix` repairs outdated skill copies and broken or direct hook settings.
 - `/guardrail report [days] [session]`: Summarize the audit log (decisions, top rules, actions that keep asking); `session` = current session only.
 - `/guardrail test`: Run the `tests:` cases of `policy.yaml` (`python check_action.py --test-policy` for CI).
 - `/guardrail undo [list]`: Restore the files backed up before the last confirmed deletion or overwrite.
@@ -73,7 +73,7 @@ Once activated:
 
 ## 4. Unit Tests
 
-Run the test suites (337 tests total):
+Run the test suites (400 tests total):
 ```bash
 python -B tests/test_check_action.py
 python -B tests/test_guardrail_hook.py

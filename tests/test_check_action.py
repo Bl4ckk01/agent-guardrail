@@ -2120,6 +2120,15 @@ class SuggestAllowPatternTests(unittest.TestCase):
                 self.assertIsNone(ca.suggest_allow_pattern(command))
 
 
+
+class DoctorFixRuleTests(unittest.TestCase):
+    def test_agents_may_run_the_doctor_but_not_its_repairs(self):
+        self.assertNotEqual(ca.evaluate_rules("python guardrail_hook.py doctor").decision, "block")
+        for text in ("python guardrail_hook.py doctor --fix", "python guardrail_hook.py doctor fix", "python guardrail_hook.py health --fix"):
+            with self.subTest(text=text):
+                self.assertEqual(ca.evaluate_rules(text).decision, "block")
+
+
 if __name__ == "__main__":
     unittest.main()
 

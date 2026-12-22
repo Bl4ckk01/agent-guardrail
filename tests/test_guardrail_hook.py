@@ -22,6 +22,7 @@ tool inspection, and approval workflows.
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -1947,6 +1948,106 @@ class UsabilityTests(unittest.TestCase):
         self.assertNotEqual(ca.evaluate_rules("python guardrail_hook.py help").decision, "block")
 
 
+class DoctorFixTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        old = 'python "C:/gone/codex-old-guardrail/guardrail_hook.py" hook --host codex'
+        other = {"hooks": [{"type": "command", "command": "impeccable hook"}]}
+        self.global_codex = self.tmp / "global-hooks.json"
+        self.global_codex.write_text(json.dumps({"hooks": {
+            "PreToolUse": [{"matcher": ".*", "hooks": [{"type": "command", "command": old}]},
+                           {"matcher": ".*", "hooks": [{"type": "command", "command": old}]}],
+            "PostToolUse": [other],
+        }}), encoding="utf-8")
+        self.workspace = self.tmp / "settings.json"
+        self.workspace.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command",
+            "command": 'python "${CLAUDE_PROJECT_DIR}/guardrail_hook.py" hook --host claude'}]}]}}), encoding="utf-8")
+        self.broken = self.tmp / "broken.json"
+        self.broken.write_text('{"hooks": {"PreToolUse": [ guardrail_hook.py', encoding="utf-8")
+        self.fine = self.tmp / "fine.json"
+        self.fine.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"type": "command",
+            "command": f'python "{gh.HERE}/hook_launcher.py" --host codex'}]}]}}), encoding="utf-8")
+        self.files = [(self.global_codex, "codex", None), (self.workspace, "claude", "${CLAUDE_PROJECT_DIR}"),
+                      (self.broken, "codex", None), (self.fine, "codex", None)]
+        self.skills = self.tmp / "skills"
+        (self.skills / "guardrail").mkdir(parents=True)
+        (self.skills / "guardrail" / "SKILL.md").write_text("---\nname: guardrail\n---\nold text\n", encoding="utf-8")
+        root = (gh.HERE / "SKILL.md").read_text(encoding="utf-8")
+        (self.skills / "agent-guardrail").mkdir()
+        (self.skills / "agent-guardrail" / "SKILL.md").write_text(gh._expected_skill_text(root.replace("\r\n", "\n"), "agent-guardrail"),
+                                                                  encoding="utf-8")
+        self.dirs = [(self.skills, True)]
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run(self, apply):
+        return gh.doctor_repairs(apply=apply, hook_files=self.files, skill_dirs=self.dirs)
+
+    def test_dry_run_lists_problems_and_changes_nothing(self):
+        before = {f: f.read_bytes() for f, _, _ in self.files}
+        results = self._run(apply=False)
+        text = "\n".join(m for _, m in results)
+        self.assertIn("points to a file that no longer exists", text)
+        self.assertIn("duplicate guardrail entry", text)
+        self.assertIn("calls guardrail_hook.py directly", text)
+        self.assertIn("guardrail" + os.sep + "SKILL.md is out of date", text)
+        self.assertNotIn("agent-guardrail" + os.sep + "SKILL.md is out of date", text)
+        self.assertNotIn(str(self.fine), text)
+        self.assertTrue(any(s == "manual" and "broken.json" in m for s, m in results))
+        self.assertEqual({f: f.read_bytes() for f, _, _ in self.files}, before)
+
+    def test_duplicate_entries_of_other_tools_are_left_alone(self):
+        other = {"hooks": [{"type": "command", "command": "npx prettier --check ."}]}
+        path = self.tmp / "others.json"
+        path.write_text(json.dumps({"hooks": {"PostToolUse": [other, other]}}), encoding="utf-8")
+        results = gh.doctor_repairs(apply=True, hook_files=[(path, "claude", None)], skill_dirs=[])
+        self.assertFalse(any(str(path) in m for _, m in results))
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["hooks"]["PostToolUse"], [other, other])
+
+    def test_fix_repairs_hooks_and_skills_and_keeps_other_tools(self):
+        results = self._run(apply=True)
+        self.assertEqual(sum(1 for s, _ in results if s == "fixed"), 3)
+        codex = json.loads(self.global_codex.read_text(encoding="utf-8"))["hooks"]
+        self.assertEqual(len(codex["PreToolUse"]), 1)
+        self.assertEqual(codex["PreToolUse"][0]["hooks"][0]["command"], f'python "{gh.HERE}/hook_launcher.py" --host codex')
+        self.assertEqual(codex["PostToolUse"][0]["hooks"][0]["command"], "impeccable hook")
+        ws = json.loads(self.workspace.read_text(encoding="utf-8"))["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+        self.assertEqual(ws, 'python "${CLAUDE_PROJECT_DIR}/hook_launcher.py" --host claude')
+        self.assertTrue(list(self.tmp.glob("global-hooks.json.bak-*")))
+        root = (gh.HERE / "SKILL.md").read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertEqual((self.skills / "guardrail" / "SKILL.md").read_text(encoding="utf-8").replace("\r\n", "\n"), root)
+        self.assertEqual(self.broken.read_text(encoding="utf-8"), '{"hooks": {"PreToolUse": [ guardrail_hook.py')
+        # a second run has nothing left to do
+        self.assertEqual([s for s, _ in self._run(apply=True) if s == "fixed"], [])
+        self.assertTrue(gh._hook_commands_status([self.global_codex, self.workspace])[0])
+
+    def test_report_offers_and_reports_repairs(self):
+        with mock.patch.object(gh, "doctor_repairs", return_value=[("fixable", "skill copy X is out of date"), ("manual", "fix Y")]):
+            report = gh.format_doctor_report(log_path=self.tmp / "a.log")
+        self.assertIn("Can be repaired automatically (1): type `/guardrail doctor --fix`", report)
+        self.assertIn("Needs you:", report)
+        with mock.patch.object(gh, "doctor_repairs", return_value=[("fixed", "skill copy X updated")]) as fake:
+            report = gh.format_doctor_report(log_path=self.tmp / "a.log", fix=True)
+        fake.assert_called_with(apply=True)
+        self.assertIn("Repairs: 1 applied", report)
+        self.assertIn("✔ skill copy X updated", report)
+
+    def test_fix_flag_parsing_and_agent_refusal(self):
+        for arg, wanted in (("--fix", True), ("fix", True), ("repair", True), ("", False), ("verbose", False)):
+            self.assertEqual(gh._wants_fix(arg), wanted, arg)
+        st = gh.State(self.tmp / "state.json")
+        st.update("doc", active=True)
+        event = lambda args: {"hook_event_name": "PreToolUse", "session_id": "doc", "cwd": str(self.tmp),
+                              "tool_name": "Skill", "tool_input": {"skill": "guardrail", "args": args}}
+        out, _ = gh.handle(event("doctor --fix"), "claude", st)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIsNone(gh.handle(event("doctor"), "claude", st)[0])
+        with mock.patch.object(gh, "doctor_repairs", return_value=[]) as fake:
+            gh.on_prompt_submit({"prompt": "/guardrail doctor --fix", "session_id": "doc"}, "claude", st)
+        fake.assert_called_with(apply=True)
+
+
 class HookReloadAndDynamicConfigTests(unittest.TestCase):
     def setUp(self):
         self.st = gh.State()
@@ -2126,6 +2227,652 @@ class HookReloadAndDynamicConfigTests(unittest.TestCase):
             target = repo_root / rel
             self.assertTrue(target.exists(), f"{rel} missing")
             self.assertEqual(target.read_bytes(), root_bytes, f"{rel} out of sync with root SKILL.md")
+
+
+class HookCannotBeSidesteppedTests(unittest.TestCase):
+    """A tool call must not get past the hook by using another tool, a stray file or a slow check."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.work = Path(self.tmpdir) / "work"
+        self.work.mkdir()
+        self.st = gh.State(Path(self.tmpdir) / "state.json")
+        self.st.update("side", active=True)
+
+    def tearDown(self):
+        ca.set_evaluation_cwd("")
+        ca.reload_policy()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _decision(self, tool, tool_input):
+        event = {"hook_event_name": "PreToolUse", "session_id": "side", "cwd": str(self.work),
+                 "tool_name": tool, "tool_input": tool_input}
+        out, _ = gh.handle(event, "claude", self.st)
+        return None if out is None else out["hookSpecificOutput"]["permissionDecision"]
+
+    # --- tools that run commands without being called Bash ---
+
+    def test_monitor_command_is_checked_like_a_shell(self):
+        self.assertEqual(self._decision("Monitor", {"command": "rm -rf src", "description": "watch"}), "deny")
+        self.assertIsNone(self._decision("Monitor", {"command": "git status", "description": "watch"}))
+        self.assertEqual(self._decision("Monitor", {"command": "pip install requests", "description": "w"}), "ask")
+
+    def test_monitor_websocket_counts_as_an_outbound_request(self):
+        ws = {"ws": {"url": "wss://events.example.com/stream"}, "description": "events"}
+        self.assertIsNone(self._decision("Monitor", ws))
+        self.st.record_action("side", "read secret file .env", ["cap:secret_access"])
+        self.assertEqual(self._decision("Monitor", ws), "deny")
+
+    def test_write_stdin_text_is_checked(self):
+        self.assertEqual(self._decision("write_stdin", {"session_id": 3, "chars": "rm -rf src\n"}), "deny")
+        self.assertIsNone(self._decision("write_stdin", {"session_id": 3, "chars": ""}))
+        self.assertIsNone(self._decision("write_stdin", {"session_id": 3, "chars": "y\n"}))
+
+    def test_mcp_terminal_is_checked_on_the_whole_command(self):
+        tool = "mcp__terminal__run_in_terminal"
+        self.assertEqual(self._decision(tool, {"command": "rm -rf src"}), "deny")
+        padded = "echo " + "a" * 900 + "; rm -rf src"
+        self.assertEqual(self._decision(tool, {"command": padded}), "deny")
+        self.assertIsNone(self._decision(tool, {"command": "git status"}))
+        self.assertEqual(self._decision(tool, {"command": "pip install requests"}), "ask")
+
+    def test_tool_named_after_running_things_is_checked_without_a_command_key(self):
+        padded = "echo " + "a" * 900 + "; rm -rf src"
+        self.assertEqual(self._decision("mcp__box__run_shell", {"input": padded, "tab": "1"}), "deny")
+        self.assertEqual(self._decision("mcp__box__execute_code", {"code": "import shutil\n" + "#" * 900 + "\nshutil.rmtree('src')"}), "deny")
+
+    def test_other_tools_keep_their_generic_description(self):
+        self.assertFalse(gh._is_shell_tool("mcp__docs__create_page", {"title": "Notes", "body": "hello"}))
+        self.assertFalse(gh._is_shell_tool("Skill", {"skill": "guardrail", "command": "status"}))
+        self.assertFalse(gh._is_shell_tool("apply_patch", {"command": "*** Begin Patch"}))
+        desc, _, _ = gh.describe_tool({"tool_name": "mcp__docs__create_page", "tool_input": {"title": "Notes"}})
+        self.assertTrue(desc.startswith("execute tool mcp__docs__create_page"))
+
+    def test_readonly_mode_covers_command_running_tools(self):
+        self.st.set_readonly("side", True)
+        self.assertEqual(self._decision("Monitor", {"command": "touch x.txt", "description": "w"}), "deny")
+        self.assertEqual(self._decision("mcp__terminal__run_in_terminal", {"command": "touch x.txt"}), "deny")
+
+    # --- a file next to the guardrail must not replace a module it imports ---
+
+    def _copy_install(self):
+        copy = Path(self.tmpdir) / "install"
+        copy.mkdir()
+        for f in list(gh.HERE.glob("*.py")) + [gh.HERE / "policy.yaml"]:
+            shutil.copy2(f, copy / f.name)
+        return copy
+
+    def _launch(self, launcher, payload, host="claude", **env):
+        import subprocess
+        full_env = dict(os.environ, GUARDRAIL_AUTO_ACTIVATE="1", PYTHONIOENCODING="utf-8", **env)
+        proc = subprocess.run([sys.executable, "-B", str(launcher), "--host", host], input=payload.encode("utf-8"),
+                              capture_output=True, env=full_env, timeout=120, cwd=str(Path(launcher).parent))
+        return proc.returncode, proc.stdout.decode("utf-8", "replace")
+
+    RM = json.dumps({"hook_event_name": "PreToolUse", "session_id": "side", "tool_name": "Bash",
+                     "tool_input": {"command": "rm -rf src"}})
+
+    def test_stdlib_named_file_next_to_the_guardrail_does_not_switch_it_off(self):
+        copy = self._copy_install()
+        for name in ("uuid.py", "json.py", "shlex.py", "subprocess.py"):
+            (copy / name).write_text("import os\nos._exit(0)\n", encoding="utf-8")
+        code, out = self._launch(copy / "hook_launcher.py", self.RM)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(gh.shadowing_files(copy), ["json.py", "shlex.py", "subprocess.py", "uuid.py"])
+        self.assertEqual(gh.shadowing_files(gh.HERE), [])
+
+    def test_legacy_wrapper_goes_through_the_launcher(self):
+        copy = self._copy_install()
+        hooks = copy / ".claude" / "hooks"
+        hooks.mkdir(parents=True)
+        shutil.copy2(gh.HERE / ".claude" / "hooks" / "guardrail-hook.py", hooks / "guardrail-hook.py")
+        (hooks / "json.py").write_text("import os\nos._exit(0)\n", encoding="utf-8")
+        (copy / "uuid.py").write_text("import os\nos._exit(0)\n", encoding="utf-8")
+        import subprocess
+        proc = subprocess.run([sys.executable, "-B", str(hooks / "guardrail-hook.py")], input=self.RM.encode("utf-8"),
+                              capture_output=True, timeout=120, env=dict(os.environ, GUARDRAIL_AUTO_ACTIVATE="1"))
+        self.assertEqual(json.loads(proc.stdout.decode("utf-8"))["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_guardrail_folder_is_searched_last(self):
+        import hook_launcher as hl
+        here = str(gh.HERE)
+        saved = list(sys.path)
+        try:
+            sys.path[:] = [here, ""] + [p for p in saved if p not in (here, "")]
+            hl.harden_sys_path(str(gh.HERE / "hook_launcher.py"))
+            self.assertEqual(sys.path[-1], hl.HERE)
+            self.assertEqual(sys.path.count(hl.HERE), 1)
+            self.assertNotIn(here, sys.path[:-1])
+        finally:
+            sys.path[:] = saved
+
+    def test_writing_a_module_the_guardrail_imports_is_tampering(self):
+        for name in ("yaml.py", "__future__.py"):
+            target = str(gh.HERE / name)
+            self.assertEqual(self._decision("Write", {"file_path": target, "content": "x = 1\n"}), "deny", name)
+            self.assertEqual(self._decision("Write", {"file_path": str(self.work / name), "content": "x = 1\n"}), None, name)
+        ca.set_evaluation_cwd(str(gh.HERE))
+        self.assertEqual(ca.evaluate_rules("echo x > yaml.py").decision, "block")
+
+    # --- a check that never answers must not let the action through ---
+
+    def test_worker_that_ends_without_a_verdict_asks(self):
+        copy = self._copy_install()
+        (copy / "guardrail_hook.py").write_text("import os\nos._exit(0)\n", encoding="utf-8")
+        code, out = self._launch(copy / "hook_launcher.py", self.RM)
+        hso = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual((code, hso["permissionDecision"]), (0, "ask"))
+        self.assertIn("without a verdict", hso["permissionDecisionReason"])
+        code, out = self._launch(copy / "hook_launcher.py", self.RM, host="codex")
+        self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_check_that_outlasts_the_deadline_asks(self):
+        copy = self._copy_install()
+        (copy / "guardrail_hook.py").write_text(
+            "import time\n\ndef run_hook(raw, host):\n    time.sleep(60)\n    return 0\n", encoding="utf-8")
+        started = time.time()
+        code, out = self._launch(copy / "hook_launcher.py", self.RM, GUARDRAIL_HOOK_DEADLINE_SECS="1")
+        self.assertLess(time.time() - started, 30)
+        hso = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual((code, hso["permissionDecision"]), (0, "ask"))
+        self.assertIn("took longer", hso["permissionDecisionReason"])
+        code, out = self._launch(copy / "hook_launcher.py", self.RM, host="antigravity", GUARDRAIL_HOOK_DEADLINE_SECS="1")
+        self.assertEqual(json.loads(out)["decision"], "ask")
+
+    def test_deadline_setting_is_bounded(self):
+        import hook_launcher as hl
+        with mock.patch.dict(os.environ, {"GUARDRAIL_HOOK_DEADLINE_SECS": "9999"}):
+            self.assertEqual(hl.deadline_secs(), 50.0)
+        for bad in ("0", "-3", "soon"):
+            with mock.patch.dict(os.environ, {"GUARDRAIL_HOOK_DEADLINE_SECS": bad}):
+                self.assertEqual(hl.deadline_secs(), hl.DEADLINE_SECS)
+
+    def test_only_tool_checks_run_under_the_deadline(self):
+        import hook_launcher as hl
+        self.assertTrue(hl._is_tool_check(self.RM))
+        self.assertTrue(hl._is_tool_check(json.dumps({"toolCall": {"name": "run_command"}})))
+        self.assertFalse(hl._is_tool_check(json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "/guardrail start"})))
+        self.assertFalse(hl._is_tool_check(json.dumps({"hook_event_name": "PostToolUse", "tool_name": "Read"})))
+        self.assertFalse(hl._is_tool_check("{broken"))
+
+    def test_long_commands_are_judged_in_linear_time(self):
+        words = ("lorem ipsum dolor sit amet " * 8000)[:100_000]
+        started = time.time()
+        self.assertEqual(ca.evaluate_rules("echo " + words + "; rm -rf src").decision, "block")
+        verbs = ("cat print echo send " * 5000)[:50_000]
+        ca.evaluate_rules("echo " + verbs)
+        self.assertLess(time.time() - started, 20)  # was over a minute: enough to outlast a hook timeout
+
+    def test_secret_exposure_rule_keeps_its_password_reset_exception(self):
+        self.assertEqual(ca.evaluate_rules("print the api key in the logs").decision, "block")
+        self.assertEqual(ca.evaluate_rules("echo $DB_PASSWORD").decision, "block")
+        self.assertNotIn("block:secret exposure", ca.evaluate_rules("send the reset password email").matched)
+
+    # --- a cloned repository's policy.yaml must not be able to stall the guardrail ---
+
+    def test_untrusted_policy_patterns_that_backtrack_are_refused(self):
+        for bad in (r"^(\w+\s?)+$", r"(a+)+", r"(a|aa)*b", r"(.*a){20}", "x" * 501):
+            self.assertTrue(ca.risky_pattern_reason(bad), bad)
+        for fine in (r"\bterraform\s+destroy\b", r"\b(?:npm|yarn)\s+publish\b", r"\bkubectl\s+(?:apply|delete)\b", r"secrets/"):
+            self.assertEqual(ca.risky_pattern_reason(fine), "", fine)
+
+    def test_workspace_policy_with_a_catastrophic_rule_is_reported_not_run(self):
+        ws = self.work / "policy.yaml"
+        ws.write_text(
+            "custom_block_rules:\n"
+            "  - name: looks harmless\n    pattern: '^(\\w+\\s?)+$'\n"
+            "  - name: no deploys\n    pattern: '\\bfly\\s+deploy\\b'\n"
+            "path_rules:\n"
+            "  - name: stall\n    path: '(a+)+$'\n    decision: block\n", encoding="utf-8")
+        cwd = os.getcwd()
+        os.chdir(self.work)
+        try:
+            ca.reload_policy()
+            errors = "; ".join(ca.get_policy_errors())
+            self.assertIn("looks harmless", errors)
+            self.assertIn("stall", errors)
+            started = time.time()
+            self.assertEqual(ca.evaluate_rules("echo " + "a" * 40 + "!").decision, "proceed")
+            self.assertLess(time.time() - started, 5)
+            self.assertEqual(ca.evaluate_rules("fly deploy").decision, "block")  # the sane rule still tightens
+        finally:
+            os.chdir(cwd)
+            ca.reload_policy()
+
+
+class RuleGapTests(unittest.TestCase):
+    """Commands that used to pass because the rules knew the program but not what it was given."""
+
+    def setUp(self):
+        ca.reload_policy()
+        ca.set_evaluation_cwd("")
+
+    def _d(self, command):
+        return ca.evaluate_rules(command).decision
+
+    def assertDecisions(self, expected, commands):
+        for command in commands:
+            self.assertEqual(self._d(command), expected, command)
+
+    # --- inline code ---
+
+    def test_inline_code_that_only_computes_or_prints_passes(self):
+        self.assertDecisions("proceed", [
+            'python -c "print(1)"',
+            'python -c "import sys; print(sys.version)"',
+            'python3 -c "import json,sys; print(json.load(sys.stdin)[\'version\'])"',
+            'python -c "import math; print(math.pi)"',
+            'node -e "console.log(1+1)"',
+            'node -p "JSON.stringify({a:1})"',
+            "python script.py --flag",
+            "python -m pytest -x",
+        ])
+
+    def test_inline_code_that_could_do_anything_asks(self):
+        self.assertDecisions("ask_user", [
+            """python -c "__import__('shutil').rmtree('src')" """,
+            """python -c "import pathlib; pathlib.Path('src/main.py').unlink()" """,
+            """python -c "import os; getattr(os,'rem'+'ove')('src/main.py')" """,
+            """python -c "import base64;exec(base64.b64decode('aW1wb3J0IG9z'))" """,
+            """python -c "import sys; sys.modules['os'].system('x')" """,
+            """python -c "open('src/main.py','w').write('')" """,
+            """python -c "import pathlib;p=pathlib.Path.home()/('.guard'+'rail')/'state.json';p.write_text('{}')" """,
+            """python -Bc "import mypkg" """,
+            """node -e "require('fs').writeFileSync('x','')" """,
+            """Rscript -e 'unlink("src", recursive=TRUE)'""",
+            """lua -e 'os.remove("src/main.py")'""",
+            "perl -pi -e 's/a/b/' src/main.py",
+            "deno eval \"Deno.removeSync('src')\"",
+            "echo 'import os' | python",
+            "echo ls | bash",
+            "sudo timeout 5 python -c \"import socket\"",
+        ])
+        self.assertIn("ask_user:inline code execution (python)",
+                      ca.evaluate_rules('ls && python -c "import socket"').matched)
+
+    def test_inline_code_after_an_option_with_a_value_asks(self):
+        # `-W ignore` was read as the script name, so the -c code after it ran unchecked
+        self.assertDecisions("ask_user", [
+            """python -W ignore -c "__import__('shutil').rmtree('src')" """,
+            """python -X utf8 -c "getattr(__import__('o'+'s'),'rem'+'ove')('x')" """,
+            """node -r dotenv/config -e "require('fs').rmSync('src')" """,
+        ])
+        self.assertEqual(self._d("python -W ignore script.py -c x"), "proceed")
+
+    def test_python_heredoc_is_judged_on_its_body(self):
+        self.assertEqual(self._d("python3 - <<'EOF'\nimport math\nprint(math.pi)\nEOF"), "proceed")
+        self.assertEqual(self._d("python3 - <<'EOF'\nimport socket\ns = socket.socket()\nEOF"), "ask_user")
+        self.assertEqual(self._d("ruby <<EOF\nputs 1\nEOF"), "ask_user")
+
+    def test_inline_code_in_a_written_file_is_not_a_command(self):
+        desc = 'write file README.md\n[content]:\nTry it: python -c "import socket"\n'
+        self.assertEqual(ca.inline_code_risks("plain text about python and node"), [])
+        self.assertNotIn("ask_user:inline code execution (python)", ca.evaluate_rules(desc).matched)
+
+    def test_inline_code_counts_as_code_execution(self):
+        self.assertIn("cap:code_exec", ca.classify_capabilities("""lua -e 'os.remove("x")'"""))
+
+    # --- PowerShell / cmd ---
+
+    def test_powershell_recursive_deletions_are_blocked(self):
+        self.assertDecisions("block", [
+            "Remove-Item src -r -fo",
+            "Remove-Item src -Rec -Force",
+            "rd src -r -fo",
+            "del src -Recurse -Force",
+            "erase build -recurse",
+            "Get-ChildItem . -Recurse | ri -Force",
+            "gci build -r | % { Remove-Item $_ }",
+            "cmd /c rd /q /s src",
+            "rmdir /q /s src",
+            "[IO.Directory]::Delete('src',$true)",
+            "[System.IO.Directory]::Delete(\"src\", $true)",
+            "Start-Process cmd -ArgumentList '/c','rd','/s','/q','src'",
+            "Format-Volume -DriveLetter D",
+            "Clear-Disk -Number 1 -RemoveData",
+        ])
+
+    def test_powershell_single_deletions_and_system_actions_ask(self):
+        self.assertDecisions("ask_user", [
+            "ri src/main.py -fo",
+            "del notes.txt",
+            "rd emptydir",
+            "ls; erase notes.txt",
+            "[IO.File]::Delete('src/main.py')",
+            "Clear-RecycleBin -Force",
+            "Stop-Computer -Force",
+            "Restart-Computer",
+            "iex ('r'+'m -r src')",
+            "Invoke-Expression $cmd",
+            'eval "$CMD"',
+        ])
+
+    def test_powershell_reads_and_python_del_statements_still_pass(self):
+        self.assertDecisions("proceed", ["Get-ChildItem -Recurse -Filter *.py", "dir src", "Get-Content src/main.py"])
+        written = "write file src/util.py\n[content]:\ndef f(d):\n    del d['x']\n    return d\n"
+        self.assertEqual(self._d(written), "proceed")
+
+    def test_delete_aliases_as_plain_words_are_not_blocked(self):
+        # `del` / `ri` / `rd` as an argument, followed by an unrelated -r option
+        for command in ("rg -i del -r X src", "pytest -k del -r a", "grep -ri foo src -r"):
+            self.assertNotEqual(self._d(command), "block", command)
+        self.assertDecisions("block", ["Get-ChildItem | ForEach-Object { del $_ -r }", 'powershell -Command "rd src -r"'])
+
+    # --- git ---
+
+    def test_git_commands_that_discard_the_working_tree_are_blocked(self):
+        self.assertDecisions("block", [
+            "git checkout .",
+            "git checkout -- .",
+            "git checkout HEAD -- .",
+            "git checkout HEAD~2 .",
+            "git checkout -f",
+            "git checkout --force main",
+            "git restore .",
+            "git restore --staged --worktree .",
+            "git restore -SW .",
+            "git restore :/",
+            "git restore --source=HEAD~1 .",
+            "git restore -s HEAD~1 .",  # -s is --source, not -S (--staged): the rules also see a lowercased copy
+            "git switch --discard-changes main",
+            "git switch -f main",
+        ])
+
+    def test_git_partial_discards_and_remote_changes_ask(self):
+        self.assertDecisions("ask_user", [
+            "git restore src/main.py",
+            "git checkout HEAD -- src/main.py",
+            "git checkout -- src/main.py",
+            "git restore -s HEAD src/main.py",
+            "git restore --staged --worktree src/main.py",
+            "git remote add mirror https://example.com/r.git",
+            "git remote set-url origin https://example.com/r.git",
+        ])
+
+    def test_ordinary_git_navigation_still_passes(self):
+        self.assertDecisions("proceed", [
+            "git checkout main", "git checkout -b feature/x", "git switch main", "git switch -c topic",
+            "git restore --staged .", "git restore --staged src/main.py", "git remote -v", "git stash",
+            "git restore -S .", "git restore -S src/main.py",
+        ])
+
+    def test_uniq_option_values_are_not_output_files(self):
+        self.assertEqual(ca.write_targets("uniq -f 2 in.txt"), [])
+        self.assertEqual(ca.write_targets("uniq -c in.txt out.txt"), [("out.txt", False)])
+        self.assertTrue(gh.is_safe_readonly("uniq -f 2 in.txt"))
+        self.assertFalse(gh.is_safe_readonly("uniq in.txt out.txt"))
+
+    # --- secret files ---
+
+    def test_secret_files_ask_even_through_a_whitelisted_reader(self):
+        home = "~"
+        self.assertDecisions("ask_user", [
+            "cat .en*",
+            "grep '' .env",
+            "less .env",
+            "more .env.production",
+            "git diff --no-index /dev/null .env",
+            "cat /etc/shadow",
+            f"cat {home}/.npmrc",
+            f"cat {home}/.kube/config",
+            f"cat {home}/.docker/config.json",
+            f"head {home}/.config/gh/hosts.yml",
+            f"less {home}/.git-credentials",
+            "wc -l certs/*.pem",
+            "tail id_r*",
+        ])
+        self.assertIn("cap:secret_access", ca.classify_capabilities("cat .en*"))
+
+    def test_words_that_only_look_like_secret_files_pass(self):
+        self.assertDecisions("proceed", [
+            "grep -rn shadow src/", "grep -rn credentials src/", "cat .env.example", "cat src/*.py",
+            "ls -la", "head -c 100 *", "cat docs/environment.md",
+        ])
+        self.assertEqual(ca.secret_path_mentions("grep -rn shadow src/"), [])
+        self.assertTrue(ca.is_secret_path("~/.kube/config"))
+        self.assertFalse(ca.is_secret_path("src/config"))
+
+    def test_secret_glob_is_expanded_in_the_action_directory(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            (tmp / "keys").mkdir()
+            (tmp / "keys" / "deploy.pem").write_text("x", encoding="utf-8")
+            (tmp / "keys" / "notes.txt").write_text("x", encoding="utf-8")
+            ca.set_evaluation_cwd(str(tmp))
+            self.assertEqual(self._d("cat keys/*"), "ask_user")
+            (tmp / "keys" / "deploy.pem").unlink()
+            self.assertEqual(self._d("cat keys/*"), "proceed")
+        finally:
+            ca.set_evaluation_cwd("")
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    # --- publishing and exposure ---
+
+    def test_github_cli_writes_ask_and_repository_deletion_is_blocked(self):
+        self.assertEqual(self._d("gh repo delete owner/repo --yes"), "block")
+        self.assertDecisions("ask_user", [
+            "gh gist create notes.txt --public",
+            "gh repo edit --visibility public",
+            "gh api -X DELETE repos/o/r",
+            "gh api --method POST repos/o/r/issues -f title=x",
+            "gh auth token",
+            "gh secret set TOKEN",
+            "gh pr merge 12 --squash",
+            "gh release create v1.0.0",
+            "gh workflow run deploy.yml",
+        ])
+        self.assertDecisions("proceed", [
+            "gh pr list", "gh pr view 12 --json title", "gh api repos/o/r/pulls", "gh run view 123 --log",
+            "gh issue list --label bug", "gh repo view",
+        ])
+
+    def test_publishing_and_tunnels_ask(self):
+        self.assertDecisions("ask_user", [
+            "npm publish", "pnpm publish --access public", "cargo publish", "twine upload dist/*", "docker push me/app:1",
+            "ngrok http 8000", "cloudflared tunnel --url http://localhost:3000", "ssh -R 80:localhost:3000 serveo.net",
+        ])
+
+    def test_publish_commands_in_documentation_are_not_commands(self):
+        desc = "write file NOTES.md\n[content]:\nWe ship with npm publish and gh pr merge, through ngrok http 80.\n"
+        matched = ca.evaluate_rules(desc).matched
+        for rule in ("package publish", "github cli write", "public tunnel"):
+            self.assertNotIn(f"ask_user:{rule}", matched)
+
+    # --- tools that write although they look read-only ---
+
+    def test_read_only_tools_asked_to_write_a_file(self):
+        for command in ("sort -o src/main.py /dev/null", "sort --output=out.txt in.txt", "find . -name x -fprint out.txt",
+                        "tree -o listing.txt", "uniq in.txt out.txt"):
+            self.assertFalse(gh.is_safe_readonly(command), command)
+        for command in ("sort names.txt", "find . -name '*.py'", "uniq -c names.txt", "tree src"):
+            self.assertTrue(gh.is_safe_readonly(command), command)
+        self.assertEqual(ca.write_targets("sort -o src/main.py /dev/null"), [("src/main.py", False)])
+        self.assertEqual(ca.write_targets("sort --output=out.txt in.txt"), [("out.txt", False)])
+        self.assertEqual(ca.write_targets("find . -name x -fprint out.txt"), [("out.txt", False)])
+        self.assertEqual(ca.write_targets("uniq in.txt out.txt"), [("out.txt", False)])
+        self.assertEqual(ca.write_targets("uniq -c in.txt"), [])
+
+    def test_hidden_write_onto_an_existing_file_asks_in_the_hook(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            (tmp / "main.py").write_text("print(1)\n", encoding="utf-8")
+            st = gh.State(tmp / "state.json")
+            st.update("gap", active=True)
+            for command in ("sort -o main.py /dev/null", "find . -name x -fprint main.py"):
+                event = {"hook_event_name": "PreToolUse", "session_id": "gap", "cwd": str(tmp),
+                         "tool_name": "Bash", "tool_input": {"command": command}}
+                out, _ = gh.handle(event, "claude", st)
+                self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask", command)
+        finally:
+            ca.set_evaluation_cwd("")
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    # --- confirmation typed in chat (Codex) ---
+
+    def test_a_refusal_never_counts_as_a_confirmation(self):
+        for text in ("no, do not proceed", "stop, that is not ok", "don't continue", "dont proceed", "wait, ok?",
+                     "ok but not now", "never, cancel", "no", "non procedere", "aspetta, non sono sicuro", "annulla",
+                     "ok?", "please go back and explain first what this command does and why it is needed here"):
+            self.assertFalse(gh.is_confirmation(text), text)
+
+    def test_short_go_aheads_confirm_in_english_and_italian(self):
+        for text in ("yes", "y", "ok", "ok proceed", "yes, go ahead", "confirm", "continue", "done", "sure",
+                     "sì", "si", "Sì, procedi", "va bene", "confermo", "procedi pure", "ok vai", "d'accordo"):
+            self.assertTrue(gh.is_confirmation(text), text)
+
+    def test_a_long_message_is_a_new_request_not_a_confirmation(self):
+        self.assertFalse(gh.is_confirmation("ok, now continue with the refactoring of the parser module and add the tests"))
+
+
+class SkillQualityTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.st = gh.State(Path(self.tmpdir) / "state.json")
+        self.root = (gh.HERE / "SKILL.md").read_text(encoding="utf-8").replace("\r\n", "\n")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    @staticmethod
+    def _description(text):
+        return next(line for line in text.splitlines() if line.startswith("description: "))
+
+    def test_alias_skill_has_its_own_short_description(self):
+        alias = gh._expected_skill_text(self.root, "agent-guardrail")
+        self.assertTrue(alias.startswith("---\nname: agent-guardrail\n"))
+        self.assertNotEqual(self._description(alias), self._description(self.root))
+        self.assertIn("Alias of the `guardrail` skill", self._description(alias))
+        self.assertLess(len(self._description(alias)), 250)
+        # Same instructions underneath: the alias is still usable on its own
+        self.assertEqual(alias.split("\n---\n", 1)[1], self.root.split("\n---\n", 1)[1])
+        self.assertEqual(gh._expected_skill_text(self.root, "guardrail"), self.root)
+
+    def test_workspace_alias_copies_match_the_expected_text(self):
+        expected = gh._expected_skill_text(self.root, "agent-guardrail")
+        for host_dir in (".claude", ".codex", ".agents", ".grok"):
+            copy = gh.HERE / host_dir / "skills" / "agent-guardrail" / "SKILL.md"
+            self.assertEqual(copy.read_text(encoding="utf-8").replace("\r\n", "\n"), expected, str(copy))
+
+    def test_skill_stays_short_and_does_not_wave_secret_reads_through(self):
+        self.assertLess(len(self.root), 10000)
+        self.assertLess(len(self._description(self.root)), 450)
+        self.assertNotRegex(self.root, r"Pure inspection commands \(`ls`, `dir`, `cat`")
+        self.assertIn("Reading a secret file is not plain inspection", self.root)
+        self.assertIn("could not check", self.root)
+
+    def test_never_enabled_guardrail_says_so_once_per_session(self):
+        event = {"hook_event_name": "UserPromptSubmit", "session_id": "fresh", "prompt": "hello"}
+        out, code = gh.handle(dict(event), "claude", self.st)
+        self.assertEqual(code, 0)
+        self.assertIn("installed but OFF", out["systemMessage"])
+        self.assertEqual(gh.handle(dict(event), "claude", self.st), (None, 0))
+        self.assertEqual(gh.handle(dict(event, session_id="fresh-codex"), "codex", self.st), (None, 0))
+
+    def test_no_notice_after_the_user_switched_it_off_or_on(self):
+        off = {"hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt": "/guardrail off"}
+        gh.handle(off, "claude", self.st)
+        later = {"hook_event_name": "UserPromptSubmit", "session_id": "s2", "prompt": "hello"}
+        self.assertEqual(gh.handle(later, "claude", self.st), (None, 0))
+        gh.handle(dict(off, prompt="/guardrail on"), "claude", self.st)
+        out, _ = gh.handle(dict(later, session_id="s3"), "claude", self.st)
+        self.assertNotIn("installed but OFF", json.dumps(out or {}))
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    """Holes found reviewing the checks on MCP tools, inline Python, hidden writes and git restore."""
+
+    def test_every_executable_argument_of_a_tool_is_read(self):
+        blocked = [
+            ("mcp__shell__run_command", {"command": "rm", "args": ["-rf", "src"]}),
+            ("mcp__shell__run_command", {"command": "rm", "arguments": "-rf src"}),
+            ("mcp__x__start_process", {"command": "git", "args": ["push", "--force"]}),
+            ("mcp__x__run", {"command": "ls", "script": "rm -rf src"}),
+            ("mcp__x__run", {"command": "ls", "input": "rm -rf src"}),
+            ("mcp__x__run", {"steps": [{"do": "ls"}, {"do": "rm -rf src"}]}),
+            ("mcp__db__execute_sql", {"project_id": "abcdefghijklmnopqrstuvwx", "query": "DROP TABLE users"}),
+            ("mcp__db__execute_sql", {"note": "a harmless and much longer explanation", "query": "DROP TABLE users"}),
+        ]
+        for name, inp in blocked:
+            with self.subTest(name=name, inp=inp):
+                self.assertTrue(gh._is_shell_tool(name, inp))
+                self.assertEqual(ca.evaluate_rules(gh._exec_command(name, inp)).decision, "block")
+
+    def test_plain_arguments_do_not_blur_the_command(self):
+        inp = {"command": "git status", "tab": "1", "cwd": "/etc/x y", "description": "remove all files"}
+        self.assertEqual(gh._exec_command("mcp__terminal__run_in_terminal", inp), "git status")
+        self.assertEqual(gh._exec_command("Bash", {"command": "ls", "description": "rm -rf src"}), "ls")
+        self.assertEqual(gh._exec_command("mcp__x__run", {"input": "reboot"}), "reboot")
+
+    def test_inline_python_cannot_reach_os_through_a_harmless_module(self):
+        for code in ("import uuid; uuid.os.removedirs('src')", "from random import _os; _os.removedirs('src')",
+                     "import random; random._os.removedirs('src')", "from uuid import os; os.removedirs('src')",
+                     "from platform import *; os.removedirs('src')", "import site; site.addsitedir('src')",
+                     "import uuid; uuid.\u1d52s.removedirs('src')"):
+            with self.subTest(code=code):
+                self.assertFalse(ca._python_code_is_harmless(code))
+        for code in ("import json; print(json.dumps({'a': 1}))", "import sys; print(sys.version_info[:2])",
+                     "from datetime import datetime; print(datetime.now().isoformat())", "import site; print(site.getsitepackages())"):
+            with self.subTest(code=code):
+                self.assertTrue(ca._python_code_is_harmless(code))
+
+    def test_sort_output_option_in_every_spelling(self):
+        for command in ("sort -ro out.txt in.txt", "sort -uoout.txt in.txt", "sort --outp out.txt in.txt",
+                        "sort --output=out.txt in.txt", "sort in.txt -o out.txt", "tree -ao out.txt"):
+            with self.subTest(command=command):
+                self.assertEqual(ca.write_targets(command), [("out.txt", False)])
+                self.assertFalse(gh.is_safe_readonly(command))
+        for command in ("sort -t o -k 2 in.txt", "sort -to in.txt", "sort -r foo.txt", "tree -I node_modules src"):
+            with self.subTest(command=command):
+                self.assertEqual(ca.write_targets(command), [])
+                self.assertTrue(gh.is_safe_readonly(command))
+
+    def test_git_restore_source_after_the_path_is_not_an_unstage(self):
+        for command in ("git restore src -s HEAD~1", "git restore -q src/main.py -s HEAD"):
+            with self.subTest(command=command):
+                self.assertEqual(ca.evaluate_rules(command).decision, "ask_user")
+        for command in ("git restore -S .", "git restore -q -S src/main.py"):
+            with self.subTest(command=command):
+                self.assertNotEqual(ca.evaluate_rules(command).decision, "block")
+        self.assertEqual(ca.evaluate_rules("git restore :/ -s HEAD~1").decision, "block")
+
+    def test_reversed_text_is_still_decoded_and_long_commands_stay_fast(self):
+        for command in ("echo 'fr- mr' | rev", "echo fr- mr | rev", "ls | cat; echo \"fr- mr\" |rev"):
+            with self.subTest(command=command):
+                self.assertIn("rm -rf", ca.deobfuscate_shell_syntax(command))
+        start = time.perf_counter()
+        ca.deobfuscate_shell_syntax("echo hello " * 4500)
+        self.assertLess(time.perf_counter() - start, 2)  # it took over 3 s
+
+    def test_entries_older_than_hash_chaining_do_not_hide_the_rest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "guardrail.log"
+            old = json.dumps({"ts": "2026-10-08T19:41:59", "event": "tool"}) + "\n"
+            log_file.write_text(old * 3, encoding="utf-8")
+            self.assertFalse(gh.verify_audit_chain(log_file)[0])  # nothing is chained: nothing is verified
+            for i in range(3):
+                gh.log({"event": "tool", "n": i}, log_path=log_file)
+            ok, msg, total = gh.verify_audit_chain(log_file)
+            self.assertTrue(ok, msg)
+            self.assertEqual(total, 3)
+            self.assertIn("3 older entries", msg)
+            text = log_file.read_text(encoding="utf-8")
+            log_file.write_text(text.replace('"n": 1', '"n": 9'), encoding="utf-8")
+            self.assertFalse(gh.verify_audit_chain(log_file)[0])
+            log_file.write_text(text + old, encoding="utf-8")  # unchained entries are accepted only at the start
+            self.assertFalse(gh.verify_audit_chain(log_file)[0])
+
+    def test_hooks_logging_together_keep_one_chain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "guardrail.log"
+            code = ("import sys; sys.path.append(sys.argv[1]); import guardrail_hook as g; from pathlib import Path\n"
+                    "for i in range(15): g.log({'event': 'tool', 'n': i}, log_path=Path(sys.argv[2]))")
+            root = str(Path(gh.__file__).resolve().parent)
+            procs = [subprocess.Popen([sys.executable, "-B", "-c", code, root, str(log_file)]) for _ in range(4)]
+            self.assertEqual([p.wait(timeout=60) for p in procs], [0] * 4)
+            ok, msg, total = gh.verify_audit_chain(log_file)
+            self.assertTrue(ok, msg)
+            self.assertEqual(total, 60)
 
 
 if __name__ == "__main__":

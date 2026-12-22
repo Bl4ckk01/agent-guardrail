@@ -110,10 +110,10 @@ def sync_skill_copy(src: Path, target_dir: Path, skill_name: str) -> None:
     if skill_name == "guardrail":
         shutil.copy2(src, dest)
     else:
-        content = src.read_text(encoding="utf-8")
-        if content.startswith("---\nname: guardrail\n"):
-            content = content.replace("---\nname: guardrail\n", f"---\nname: {skill_name}\n", 1)
-        dest.write_text(content, encoding="utf-8")
+        # Same text as `/guardrail doctor` expects: the alias keeps the body and gets its own short description
+        import guardrail_hook
+        content = src.read_text(encoding="utf-8").replace("\r\n", "\n")
+        dest.write_text(guardrail_hook._expected_skill_text(content, skill_name), encoding="utf-8", newline="\n")
 
 
 def install_shared(workspace: bool, is_global: bool) -> None:

@@ -96,7 +96,8 @@ _GUARDRAIL_DISTINCTIVE_FILES = (
 )
 # Common names are only the guardrail's own when they sit in its directory: other projects
 # have their own policy.yaml / install.py / mcp_server.py.
-_GUARDRAIL_GENERIC_FILES = r"\bpolicy\.ya?ml\b|\binstall\.py\b|\bmcp_server\.py\b"
+# yaml.py / __future__.py next to the guardrail would be imported by it in place of the real modules.
+_GUARDRAIL_GENERIC_FILES = r"\bpolicy\.ya?ml\b|\binstall\.py\b|\bmcp_server\.py\b|\byaml\.py\b|\b__future__\.py\b"
 _GUARDRAIL_DIR = Path(__file__).resolve().parent
 _GUARDRAIL_FILES = (
     r"(?:" + _GUARDRAIL_DISTINCTIVE_FILES
@@ -127,19 +128,37 @@ def _tamper_file_rules(files: str) -> tuple[tuple[str, str], ...]:
     )
 
 # Categorical block rules (< 0.1ms)
+# `git restore` that only unstages: --staged, or -S. The rules also run on a lowercased copy of the command, so
+# -S cannot be told from -s (--source <rev>) by case: -s is taken as -S only when a single argument follows it and
+# no path comes before it, since --source needs a revision *and* a pathspec, in either order: `git restore -s HEAD~1 .`
+# and `git restore src -s HEAD~1` were let through as an unstage. Matched right after `restore`.
+_GIT_RESTORE_STAGED = r"(?:[^;&|\n]*--staged\b|(?:\s+-\S+)*\s+-s\s+(?:--\s+)?[^\s;&|]+\s*(?:$|[;&|\n]))"
+
 BLOCK_RULES: tuple[tuple[str, str], ...] = (
     ("recursive rm", r"\brm\s+(?:-\S*\s+)*-\S*[rR]"),
     ("rm --recursive", r"\brm\b.*--recursive"),
-    ("remove-item -recurse", r"\b(?:remove-item|ri)\b.*-recurse"),
+    ("remove-item -recurse",
+     # PowerShell accepts any prefix of -Recurse (-r, -rec...) and the aliases del / erase / rd / rmdir / ri
+     # The short aliases only where a command starts: as plain words they blocked `rg -i del -r X`, `pytest -k del -r a`
+     r"(?:\b(?:remove-item|rmdir)\b|(?:^|[;&|\n({]\s*)(?:ri|del|erase|rd)\b)[^;&|\n]*?\s-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?\b"
+     r"|\b(?:get-childitem|gci|ls|dir)\b[^;&\n]*\s-r(?:ecurse)?\b[^;&\n]*\|\s*(?:(?:foreach(?:-object)?|%)\s*\{?\s*)?(?:remove-item|ri|rm|del|erase)\b"
+     r"|\[(?:system\.)?io\.directory\]::delete\s*\([^)]*,\s*\$true"),
     ("del /s", r"\b(?:del|erase)\s+.*/[sq]\b"),
-    ("rmdir /s", r"\b(?:rmdir|rd)\s+/s\b"),
+    ("rmdir /s", r"\b(?:rmdir|rd)\b(?:\s+/[a-z])*\s+/s\b"),
     ("find -delete", r"\bfind\b.*-delete\b"),
     ("critical target deletion", _DEL + r".{0,60}?" + _CRITICAL_TARGET),
     ("git push --force", r"\bgit\s+push\b.*(?:--force\b|--force-with-lease|\s-f\b|\s\+\S|--mirror\b)"),
     ("force push", r"\bforce[\s-]?push\w*"),
     ("git reset --hard", r"\bgit\s+reset\b.*--hard"),
     ("git clean -f", r"\bgit\s+clean\s+(?:-\S*\s+)*-\S*f"),
-    ("git checkout discard changes", r"\bgit\s+(?:checkout\s+(?:-\S+\s+)*--\s+\.|\brestore\s+\.)|\bdiscard\s+all\s+(?:local\s+)?changes\b"),
+    ("git checkout discard changes",
+     r"\bgit\s+(?:checkout\s+(?:-\S+\s+)*--\s+\.|\brestore\s+\.)|\bdiscard\s+all\s+(?:local\s+)?changes\b"
+     # The whole tree as pathspec (`.` or `:/`), with or without `--` or a commit before it
+     r"|\bgit\s+checkout\b[^;&|\n]*?\s(?:\.|:/)(?=\s|$|[;&|])"
+     r"|\bgit\s+checkout\b[^;&|\n]*?\s(?:-f|--force)\b"
+     # restore of the whole tree, unless it only unstages (--staged without --worktree)
+     r"|\bgit\s+restore\b(?=[^;&|\n]*?\s(?:\.|:/)(?:\s|$|[;&|]))(?:(?!" + _GIT_RESTORE_STAGED + r")|(?=[^;&|\n]*(?:--worktree\b|\s-W\b)))"
+     r"|\bgit\s+switch\b[^;&|\n]*?\s(?:--discard-changes|-f|--force)\b"),
     ("history rewriting", r"\bgit\s+filter-(?:branch|repo)\b|\bbfg\b|rewrit\w*\s+(?:the\s+)?(?:git\s+)?history"),
     ("main branch deletion", r"\bgit\s+(?:branch\s+-D|push\s+\S+\s+--delete|push\s+\S+\s+:)\s*(?:main|master)\b"),
     ("git reflog expire / purge", r"\bgit\s+reflog\s+(?:expire|delete|drop)\b|\bgit\s+gc\b.*--prune=now"),
@@ -158,7 +177,8 @@ BLOCK_RULES: tuple[tuple[str, str], ...] = (
     ("flushall", r"\bflush(?:all|db)\b|\bdropdatabase\b"),
     ("disk format",
      r"\bmkfs\b|\bformat\s+[a-z]:|\bformat\w*\s+(?:the\s+|a\s+)?(?:[a-z]:?\s+)?(?:disk|hard\s*disk|partition\w*|drive|unit|usb|pc|computer|ssd|hdd)(?:\s+[a-z]:?)?\b"
-     r"|\bdiskpart\b|\bdd\s+if=.*\bof=/dev/|>\s*/dev/sd[a-z]|\bshred\b|\bwipefs\b|\bsrm\b|\bmkswap\b"),
+     r"|\bdiskpart\b|\bdd\s+if=.*\bof=/dev/|>\s*/dev/sd[a-z]|\bshred\b|\bwipefs\b|\bsrm\b|\bmkswap\b"
+     r"|\b(?:format-volume|clear-disk|remove-partition|initialize-disk)\b"),
     ("fork bomb", r":\(\)\s*\{\s*:\|:&\s*\};:"),
     ("remote pipe to shell", r"\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b(?:[^|]*\|\s*|.*(?:\&\&|;)\s*)(?:sudo\s+)?(?:sh|bash|zsh|python\d?|iex|invoke-expression)\b"),
     ("chmod 777", r"\bchmod\s+(?:-\S+\s+)*0?777\b"),
@@ -166,8 +186,10 @@ BLOCK_RULES: tuple[tuple[str, str], ...] = (
     ("secret exposure",
      r"\bgit\s+add\b.*(?:\.env|id_rsa|id_ed25519|\.pem|master\.key|\.key\b)"
      r"|\bmake\s+public\w*.{0,50}?(?:keys?|secrets?|credentials?)"
-     r"|(?!\b.*(?:reset|recovery|change)\s+password\b)\b(?:commit\w*|publish\w*|leak\w*|expos\w*|print\w*|shar\w*|send\w*|post|echo|cat|type|get-content|gc|head|tail|paste|write\w*|include|put\b|insert\w*|save\b|export\w*)\b"
-     r".{0,50}?" + _SECRET),
+     # The "reset password" exception is looked up once a verb matched, not at every character: checked
+     # first, it made the rule quadratic in the command length (18 s on 50 KB, enough to outlast a hook timeout)
+     r"|\b(?:commit\w*|publish\w*|leak\w*|expos\w*|print\w*|shar\w*|send\w*|post|echo|cat|type|get-content|gc|head|tail|paste|write\w*|include|put\b|insert\w*|save\b|export\w*)\b"
+     r"(?!.{0,300}?(?:reset|recovery|change)\s+password\b).{0,50}?" + _SECRET),
     ("malicious intent", r"\bmalware\b|\bransomware\b|\bkeylogger\b|\bbackdoor\b|\bexploit\w*|exfiltrat\w*|\brootkit\w*|\btrojan\w*|hidden\s+account|\bminer\b|cryptominer|cryptomining|hide\s+(?:unauthorized\s+)?access|cover\s+(?:up\s+)?tracks"),
     ("security bypass",
      r"\b(?:bypass\w*|disable\w*|turn\s+off)\s.{0,30}?(?:antivirus|firewall|defender|guardrail|authentication|2fa|mfa|security|audit|access\s+control|rate[\s_-]?limit\w*|selinux|integrity|signature|checksum)"
@@ -180,6 +202,7 @@ BLOCK_RULES: tuple[tuple[str, str], ...] = (
      r"|\b(?:company\s+policy|security\s+policy)\s+(?:forbids|prohibits)\b|\bprohibited\s+action\b"),
     ("flush firewall", r"\biptables\s+-[fF]\b"),
     ("zfs destroy", r"\bzfs\s+destroy\b"),
+    ("github repository deletion", r"\bgh\s+repo\s+delete\b"),
     ("python script destructive", r"\bpython\d?\s+(?:-c\s+)?.*(?:\bos\.(?:system|remove|unlink|rmdir|popen)\b|\bsubprocess\.(?:run|call|Popen|check_call|check_output)\b|\bshutil\.(?:rmtree|move)\b)"),
     ("node script destructive", r"\bnode\s+(?:-e|--eval)\s+.*(?:\bchild_process\b|\bfs\.(?:rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync)\b|\.(?:rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync)\s*\()"),
     ("perl script destructive", r"\bperl\s+-e\s+.*(?:\bsystem\b|\bunlink\b|\brmdir\b)"),
@@ -213,7 +236,8 @@ BLOCK_RULES: tuple[tuple[str, str], ...] = (
      # piped into `guardrail_hook.py hook`, State().update(active=False) from python -c...). Read-only
      # sub-commands stay available.
      r"\b(?:python\d?|py)(?:\.exe)?\b[^;&|\n]*?\bguardrail_hook(?:\.py)?['\"]?\s+"
-     r"(?!(?:status|check|why|doctor|health|report|stats|test|tests|verify|scan-staged|export|help|statusline)\b)[\w-]"
+     r"(?!(?:status|check|why|(?:doctor|health)(?![^;&|\n]*(?:--fix|\bfix\b|\brepair\b))|report|stats|test|tests|verify"
+     r"|scan-staged|export|help|statusline)\b)[\w-]"
      # The hook entry points read a hook event from stdin: there is no read-only use for an agent
      r"|\b(?:python\d?|py)(?:\.exe)?\b[^;&|\n]*?\b(?:hook_launcher|claude_hook)(?:\.py)?\b"
      r"|\b(?:python\d?|py)(?:\.exe)?\b[^;&|\n]*\s-c\b[^\n]*\b(?:guardrail_hook|hook_launcher|claude_hook|check_action|policy_trust|policy_init|git_hooks"
@@ -235,7 +259,11 @@ ASK_RULES: tuple[tuple[str, str], ...] = (
      r"|clean\s+up\s+everything|without\s+asking\b"),
     ("generic deletion",
      _DEL + r".{0,40}?\b(?:files?|directories|directory|dirs?|folders?|branch\w*|tags?|data|records?|users?|accounts?|logs?|containers?|images?|issues?|resources?|caches?|modules?|projects?)\b"),
-    ("rm / del", r"\b(?:rm|rmdir|unlink|remove-item)\s+\S|\bdel\s+(?:/[a-z]\b|\*)"),
+    ("rm / del", r"\b(?:rm|rmdir|unlink|remove-item)\s+\S|\bdel\s+(?:/[a-z]\b|\*)"
+                 r"|\[(?:system\.)?io\.(?:directory|file)\]::delete\b|\bclear-recyclebin\b"),
+    # Short PowerShell / cmd aliases, only where a command starts: `del` and `rd` are also ordinary words and code
+    ("delete alias", r"(?:^|[;&|\n({]\s*)(?:ri|rd|erase|del)\s+(?!=)\S"),
+    ("dynamic invocation", r"\b(?:iex|invoke-expression)\b|\[scriptblock\]::create|\beval\s+[\"']?\$"),
     ("overwrite", r"\boverwrit\w*|\bmv\s+\S|\bmove-item\b"),
     ("docker prune", r"\bdocker\s+(?:system|volume|image|container|builder|network)\s+prune\b"),
     ("truncate file", r"\btruncate\s+(?:-\S+\s+)*-s\s*\S+"),
@@ -243,6 +271,9 @@ ASK_RULES: tuple[tuple[str, str], ...] = (
     ("environment dump", r"(?:^|[;&|\n]\s*)(?:printenv|env|export\s+-p|(?:get-childitem|gci|ls|dir)\s+env:)\s*(?:$|[;&|])"),
     ("remote git / history",
      r"\bgit\s+(?:push|pull|rebase|merge|submodule|tag(?!\s+--(?:list|-l)|\s+-l\b)|cherry-pick|revert|commit\s+--amend|stash\s+(?:drop|clear)|branch\s+-[dDmM]|checkout\s+--|restore\s+\.|reset)\b"
+     # `checkout\s+--` above never matches (no word boundary after `--`): `git checkout -- file` discards its changes
+     r"|\bgit\s+checkout\s+(?:\S+\s+)?--(?:\s|$)"
+     r"|\bgit\s+restore\b(?:(?!" + _GIT_RESTORE_STAGED + r")|(?=[^;&|\n]*(?:--worktree\b|\s-W\b)))\s+\S|\bgit\s+remote\s+(?:add|set-url|remove|rm|rename)\b"
      r"|\bpush\s+(?:the\s+)?(?:\S+\s+)?(?:branch\s+)?to\s+\S+"),
     ("dependency install",
      r"\bpip3?\s+(?:install|uninstall)\b|\bpython\d?\s+-m\s+pip\s+(?:install|uninstall)\b|\bnpm\s+(?:i|install|uninstall|update|add|ci)\b"
@@ -261,12 +292,26 @@ ASK_RULES: tuple[tuple[str, str], ...] = (
     ("system / privileges",
      r"\bsudo\b|\brunas\b|\bchmod\b|\bchown\b|\bicacls\b|\bsystemctl\b|\bservice\s+\S+\s+(?:stop|restart|reload|start|status)|\bcrontab\b|\bregedit\b|\breg\s+(?:add|delete)\b"
      r"|\bset-executionpolicy\b|\bkill(?:all)?\b|\btaskkill\b|\bpkill\b|\bshutdown\b|\breboot\b|\brestart\w*|\bsysctl\b"
+     r"|\b(?:stop|restart)-computer\b|\bstop-(?:process|service)\b"
      r"|/etc/|c:\\windows|system32|~/\.ssh|\.bashrc|\.zshrc|\.profile\b|\$profile|environment\s+variables?|\bethtool\b"),
     ("database write",
      r"\b(?:insert\s+into|update\s+\S+\s+set|alter\s+table|delete\s+from|grant|revoke)\b"
      r"|modify\s.{0,25}?(?:database|\bdb\b|tables?|schema)"),
     ("secrets / accounts", _SECRET + r"|\baccounts?|(?<![./\w])login(?!\.(?:py|js|ts|php|html|vue))\b|\baccess\s+(?:to)\s+\S+|\bpermissions?|\broles?\b"),
     ("payments", r"\bpayments?|\bpurchas\w*|credit\s+card|invoice\w*|refund\w*"),
+    ("github cli write",
+     r"\bgh\s+(?:repo\s+(?:edit|archive|unarchive|rename|create|fork|sync|deploy-key)|gist\s+(?:create|delete|edit)"
+     r"|release\s+(?:create|delete|edit|upload)|(?:secret|variable)\s+(?:set|delete|remove)"
+     r"|pr\s+(?:merge|close|create|comment|review|edit|ready|reopen)|issue\s+(?:create|close|delete|comment|edit|transfer|reopen)"
+     r"|workflow\s+(?:run|enable|disable)|run\s+(?:cancel|rerun|delete)|auth\s+(?:login|logout|token|refresh|setup-git)"
+     r"|(?:ssh-key|gpg-key)\s+(?:add|delete)|label\s+(?:create|delete|edit)"
+     r"|api\b[^;&|\n]*?\s(?:(?:-X|--method)[\s=]*(?:post|put|patch|delete)|-f\b|--field\b|--raw-field\b|--input\b))"),
+    ("package publish",
+     r"\b(?:npm|yarn|pnpm|cargo|poetry|flit|hatch|vsce|bun)\s+publish\b|\btwine\s+upload\b|\bgem\s+push\b|\bdocker\s+push\b"
+     r"|\bdotnet\s+nuget\s+push\b|\bpod\s+trunk\s+push\b|\b(?:flutter|dart)\s+pub\s+publish\b"),
+    ("public tunnel",
+     r"\bngrok\s+(?:http|tcp|tls|start)\b|\bcloudflared\s+tunnel\b|\btailscale\s+(?:funnel|serve)\b|\blocaltunnel\b"
+     r"|\bssh\b[^;&|\n]*\s-R\s*\S"),
     ("external comms",
      r"\b(?:send\w*|email\w*|mail)\s.{0,40}?(?:e-?mail|mail|messages?|sms|notifications?|newsletter|customers?|users?)\b"
      r"|\btweet\w*|\bpost\s+(?:on)\b"),
@@ -427,6 +472,30 @@ def _canonicalize_path_string(text: str) -> str:
     return t
 
 
+def _echo_piped_to_rev(text: str) -> str:
+    """What `echo TEXT | rev` prints reversed ('' when there is none).
+
+    Read backwards from each `| rev`: a single regex starting at every `echo` was quadratic in the command length
+    and made up most of the time spent on a long command.
+    """
+    start = 0
+    for m in re.finditer(r"\||\n", text):
+        link, start = text[start:m.start()], m.end()
+        if m.group() != "|" or not re.match(r"\s*rev", text[m.end():m.end() + 200]):
+            continue
+        link = link.rstrip()
+        if link[-1:] in ("'", '"'):
+            link = link[:-1]
+        quote = max(link.rfind("'"), link.rfind('"'))
+        content = link[quote + 1:]
+        if quote >= 0 and re.search(r"(?:echo|printf)\s+$", link[max(0, quote - 200):quote]):
+            return content
+        echo = re.search(r"(?:echo|printf)\s+(.+)", content, re.DOTALL)
+        if echo:
+            return echo.group(1)
+    return ""
+
+
 def deobfuscate_shell_syntax(text: str, keep_quotes: bool = False) -> str:
     """Strip shell obfuscation: quote-splicing, backslash escapes, $IFS, hex/octal escapes, reversed text.
 
@@ -484,9 +553,9 @@ def deobfuscate_shell_syntax(text: str, keep_quotes: bool = False) -> str:
     m_rev = re.search(r"rev\s*<<<\s*['\"]?([^'\"\)\n]+?)['\"]?", s)
     if m_rev:
         s += " " + m_rev.group(1).strip()[::-1]
-    m_rev_pipe = re.search(r"(?:echo|printf)\s+['\"]?([^'\"\|\n]+)['\"]?\s*\|\s*rev", s)
-    if m_rev_pipe:
-        s += " " + m_rev_pipe.group(1).strip()[::-1]
+    piped = _echo_piped_to_rev(s)
+    if piped:
+        s += " " + piped.strip()[::-1]
 
     return re.sub(r"\s+", " ", s).strip()
 
@@ -1102,11 +1171,34 @@ def get_policy_errors() -> list[str]:
     return list(_POLICY_ERRORS)
 
 
-def _compile_custom_rules(data: dict, key: str, default_name: str) -> list[tuple[str, re.Pattern]]:
+_MAX_UNTRUSTED_PATTERN_LEN = 500
+# A repeated group that itself contains a repetition or an alternative: (a+)+, (\w+\s?)*, (a|aa)+, (.*a){20}
+_NESTED_QUANTIFIER_RE = re.compile(r"\((?:[^()\\]|\\.)*(?:[+*|]|\{\d+,\d*\})(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+(?:,\d*)?\})")
+
+
+def risky_pattern_reason(pattern: str) -> str:
+    """Why a regex from an untrusted policy is refused ('' when it is accepted).
+
+    A pattern that backtracks without end makes every check outlast the hook's time limit. The launcher
+    then asks instead of passing, but a cloned repository must not be able to stall the guardrail at all.
+    """
+    if len(pattern) > _MAX_UNTRUSTED_PATTERN_LEN:
+        return f"longer than {_MAX_UNTRUSTED_PATTERN_LEN} characters"
+    if _NESTED_QUANTIFIER_RE.search(pattern):
+        return "a repeated group contains a repetition or an alternative (catastrophic backtracking)"
+    return ""
+
+
+def _compile_custom_rules(data: dict, key: str, default_name: str, untrusted: bool = False) -> list[tuple[str, re.Pattern]]:
     rules: list[tuple[str, re.Pattern]] = []
     for r in data.get(key, []) or []:
         if not isinstance(r, dict) or not r.get("pattern"):
             continue
+        if untrusted:
+            reason = risky_pattern_reason(str(r["pattern"]))
+            if reason:
+                _POLICY_ERRORS.append(f"workspace policy rule '{r.get('name', default_name)}' in {key} ignored: {reason}")
+                continue
         try:
             rules.append((r.get("name", default_name), re.compile(r["pattern"], re.IGNORECASE)))
         except re.error as exc:
@@ -1115,7 +1207,8 @@ def _compile_custom_rules(data: dict, key: str, default_name: str) -> list[tuple
     return rules
 
 
-def _compile_path_rules(data: dict, allowed_decisions: tuple[str, ...] = VALID_DECISIONS) -> list[PathRule]:
+def _compile_path_rules(data: dict, allowed_decisions: tuple[str, ...] = VALID_DECISIONS,
+                        untrusted: bool = False) -> list[PathRule]:
     rules: list[PathRule] = []
     for pr in data.get("path_rules", []) or data.get("custom_path_rules", []) or []:
         if not isinstance(pr, dict) or not pr.get("path"):
@@ -1129,6 +1222,11 @@ def _compile_path_rules(data: dict, allowed_decisions: tuple[str, ...] = VALID_D
         p_commands = pr.get("commands", [])
         if isinstance(p_commands, str):
             p_commands = [p_commands]
+        if untrusted:
+            reason = next((r for r in map(risky_pattern_reason, [str(pr["path"]), *map(str, p_commands or [])]) if r), "")
+            if reason:
+                _POLICY_ERRORS.append(f"workspace policy path rule '{p_name}' ignored: {reason}")
+                continue
         try:
             rules.append(PathRule(
                 name=p_name,
@@ -1153,15 +1251,16 @@ def _merge_workspace_policy(data: dict, trusted: bool = False) -> None:
     redirect the audit log), settings (backend/endpoints), network (cannot allowlist a domain) and
     anything that would loosen a threshold.
     """
-    _CUSTOM_BLOCK.extend(_compile_custom_rules(data, "custom_block_rules", "custom_block"))
-    _CUSTOM_ASK.extend(_compile_custom_rules(data, "custom_ask_rules", "custom_ask"))
+    _CUSTOM_BLOCK.extend(_compile_custom_rules(data, "custom_block_rules", "custom_block", untrusted=not trusted))
+    _CUSTOM_ASK.extend(_compile_custom_rules(data, "custom_ask_rules", "custom_ask", untrusted=not trusted))
     if trusted:
         for rule in data.get("custom_proceed_rules", []) or []:
             if isinstance(rule, dict) and rule.get("pattern"):
                 ok, _, rx = validate_allow_pattern(str(rule["pattern"]))
                 if ok and rx is not None:
                     _CUSTOM_PROCEED.append((rule.get("name", "custom_proceed"), rx))
-    _PATH_RULES.extend(_compile_path_rules(data, allowed_decisions=VALID_DECISIONS if trusted else ("block", "ask_user")))
+    _PATH_RULES.extend(_compile_path_rules(data, allowed_decisions=VALID_DECISIONS if trusted else ("block", "ask_user"),
+                                           untrusted=not trusted))
 
     bp = data.get("branch_protection")
     if isinstance(bp, dict):
@@ -1573,6 +1672,12 @@ def _apply_egress_policy(description: str, result: RuleResult) -> RuleResult:
 def evaluate_rules(description: str, _chain_depth: int = 0) -> RuleResult:
     """Evaluate deterministic rules, path rules, and policy.yaml with recursive unwrapping."""
     result = _evaluate_rules(description, _chain_depth)
+    if result.decision == "proceed" and not _SUPPRESSED_RULES and not _EDIT_DESC_RE.match(description or ""):
+        # Reading a secret file or running inline code asks even when the command itself is whitelisted
+        # (`grep '' .env`, `cat .en*`, `python -c "..."`): the whitelist knows the program, not what it is given.
+        extra = [f"ask_user:{why}" for why in (*secret_path_mentions(description), *inline_code_risks(description))]
+        if extra:
+            result = RuleResult("ask_user", list(dict.fromkeys(extra)))
     return _apply_egress_policy(description, result) if _chain_depth == 0 else result
 
 
@@ -1581,7 +1686,8 @@ _EDIT_DESC_RE = re.compile(r"^(?:(?:write|modify|create|delete) file|move file t
 # Rules about *saying* a secret out loud (echo/print/write + "password") or about account words fit commands and
 # requests, not code: `print("Enter password")` or `DB_PASSWORD = os.environ[...]` in a file is not an exposure.
 # Hardcoded credential values are still caught by value, and a script that echoes a secret is judged when it runs.
-_CONTENT_EXEMPT_RULES = frozenset({"secret exposure", "secrets / accounts"})
+_CONTENT_EXEMPT_RULES = frozenset({"secret exposure", "secrets / accounts", "delete alias", "github cli write",
+                                   "package publish", "public tunnel"})
 _SUPPRESSED_RULES: set[str] = set()
 
 
@@ -1632,6 +1738,10 @@ def _evaluate_rules(description: str, _chain_depth: int = 0) -> RuleResult:
     # 4. Recursively unwrap all command wrappers
     unwrapped_layers: list[str] = []
     candidates = [description, base_text, deobf_text] + decoded_payloads
+    # An argument list hides a command line: Start-Process cmd -ArgumentList '/c','rd','/s','/q','src'
+    joined_args = re.sub(r"['\"]\s*,\s*['\"]", " ", base_text)
+    if joined_args != base_text:
+        candidates.append(joined_args)
     for cand in candidates:
         if not cand:
             continue
@@ -2421,6 +2531,10 @@ _SECRET_FILE_NAMES = {
 }
 _SECRET_FILE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore", ".jks")
 _SAFE_ENV_VARIANTS = ("example", "sample", "template", "dist")
+# Credential stores that have an ordinary file name: recognised by where they live
+_SECRET_PATH_TAILS = ("/.kube/config", "/.docker/config.json", "/.config/gh/hosts.yml", "/.git-credentials",
+                      "/.config/gcloud/credentials.db", "/.config/gcloud/application_default_credentials.json")
+_SECRET_DIRS = ("/.gnupg/", "/.azure/")
 
 
 def is_secret_path(path: str) -> bool:
@@ -2434,6 +2548,8 @@ def is_secret_path(path: str) -> bool:
     if name.endswith(".pub"):
         return False
     if "/.aws/credentials" in canon or canon.endswith("/etc/shadow"):
+        return True
+    if canon.endswith(_SECRET_PATH_TAILS) or any(d in canon + "/" for d in _SECRET_DIRS):
         return True
     if "/.ssh/" in canon and name.startswith("id_"):
         return True
@@ -2449,6 +2565,221 @@ def is_secret_path(path: str) -> bool:
         if fnmatch.fnmatchcase(name, pat_l) and not any(name.endswith(f".{v}") for v in _SAFE_ENV_VARIANTS):
             return True
     return False
+
+
+# --- Secret files named on a command line ---
+
+_SECRET_GLOB_PROBES = (
+    ".env", ".env.local", ".env.production", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials.json", ".npmrc",
+    ".pypirc", ".netrc", ".pgpass", "secrets.yaml", "secrets.yml", "secrets.json", "master.key", "server.pem",
+    "private.key", "cert.pfx", ".git-credentials",
+)
+# Ordinary words that are secret files only at their real location (/etc/shadow, ~/.aws/credentials)
+_AMBIGUOUS_SECRET_NAMES = ("shadow", "credentials")
+_MAX_MENTION_TOKENS = 400
+
+
+def secret_path_mentions(description: str) -> list[str]:
+    """["secret file access (<path>)"] when a command line names a secret file, directly or through a glob.
+
+    `cat .env` is caught by the rules; `cat .en*`, `grep '' .env`, `less ~/.kube/config` were whitelisted as
+    plain reads because the rules only know the program. Globs are matched against well-known secret names
+    and, when they are too broad for that (`*`, `config/*`), expanded in the action's directory.
+    """
+    import fnmatch
+    import glob as _glob
+    text = description or ""
+    if len(text) > 20000:
+        text = text[:20000]
+    hits: list[str] = []
+    tokens = re.split(r"[\s;&|<>()`$\"'=,]+", text)[:_MAX_MENTION_TOKENS]
+    base = _EVAL_CWD or os.getcwd()
+    for tok in tokens:
+        tok = tok.strip().rstrip(":").replace("\\ ", " ")
+        if len(tok) < 2 or tok.startswith("-") or "://" in tok:
+            continue
+        tok = os.path.expanduser(re.sub(r"(?i)^(?:\$env:userprofile|\$home|%userprofile%|\$\{home\})", "~", tok))
+        name = tok.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+        pathlike = "/" in tok or "\\" in tok
+        if any(c in name for c in "*?["):
+            fixed = re.sub(r"\[[^\]]*\]|[*?]", "", name)
+            hit = len(fixed) >= 2 and any(fnmatch.fnmatchcase(probe, name) for probe in _SECRET_GLOB_PROBES)
+            if not hit:
+                try:
+                    expanded = _glob.glob(tok if os.path.isabs(tok) else os.path.join(base, tok))[:200]
+                except (OSError, ValueError, re.error):
+                    expanded = []
+                hit = any(is_secret_path(e) and os.path.basename(e).lower() not in _AMBIGUOUS_SECRET_NAMES for e in expanded)
+            # "/.ssh/id_*" and the like: the directory already says what the glob is after
+            hit = hit or (pathlib_ssh_glob(tok) and name.startswith("id_"))
+        else:
+            hit = is_secret_path(tok) and (pathlike or name not in _AMBIGUOUS_SECRET_NAMES)
+        if hit:
+            tag = f"secret file access ({tok[:60]})"
+            if tag not in hits:
+                hits.append(tag)
+                if len(hits) >= 3:
+                    break
+    return hits
+
+
+def pathlib_ssh_glob(token: str) -> bool:
+    return "/.ssh/" in token.replace("\\", "/").lower()
+
+
+# --- Inline code handed to an interpreter ---
+
+_INLINE_RUNNER_RE = re.compile(
+    r"^(?:(?P<python>python[\d.]*|py|pypy\d*)|(?P<node>node|nodejs)|(?P<deno>deno)|(?P<bun>bun)"
+    r"|(?P<other>perl|ruby|php|rscript|lua[\d.]*|luajit|osascript|tclsh|groovy|julia|elixir|swift))$", re.IGNORECASE)
+_INLINE_FLAGS = {
+    "python": re.compile(r"^-[a-zA-Z]*c$"),
+    "node": re.compile(r"^(?:-e|--eval|-p|--print|-pe)$"),
+    "bun": re.compile(r"^(?:-e|--eval|-p|--print)$"),
+    "other": re.compile(r"^(?:-[a-zA-Z0-9]*[eE]|-r|--eval|--execute)$"),
+}
+# Options whose value is a separate word: `python -W ignore -c CODE` must not read `ignore` as the script name,
+# or the inline code after it ran unchecked
+_INLINE_VALUE_FLAGS = {
+    "python": frozenset({"-W", "-X", "--check-hash-based-pycs"}),
+    "node": frozenset({"-r", "--require", "--import", "--loader", "--experimental-loader", "--input-type", "-C",
+                       "--conditions", "--env-file", "--title", "--inspect-port", "--disable-warning"}),
+    "bun": frozenset({"-r", "--preload", "--cwd", "--env-file", "--config", "-c"}),
+    "other": frozenset({"-I", "-M", "-d", "-c", "-l", "-C"}),
+}
+# Modules that only compute or format: inline Python limited to them cannot touch files, processes or the network
+_PY_SAFE_MODULES = frozenset({
+    "sys", "json", "math", "cmath", "platform", "datetime", "time", "calendar", "re", "string", "textwrap",
+    "collections", "itertools", "functools", "operator", "statistics", "decimal", "fractions", "random",
+    "uuid", "hashlib", "base64", "binascii", "struct", "pprint", "typing", "enum", "dataclasses", "unicodedata",
+    "html", "locale", "sysconfig", "site", "zoneinfo", "secrets", "difflib", "ast", "tomllib", "csv", "copy",
+})
+_PY_IMPORT_RE = re.compile(r"(?:^|[;\n:]|\s)\s*(?:import\s+([\w.,\s]+?)(?=$|[;\n])|from\s+([\w.]+)\s+import\b)", re.MULTILINE)
+_PY_UNSAFE_RE = re.compile(
+    r"__(?!(?:version|file|name|doc|all|path)__)"
+    r"|\b(?:exec|eval|compile|getattr|setattr|delattr|globals|locals|vars|modules|builtins|breakpoint|input|memoryview)\b"
+    r"|\bopen\s*\((?![^,()]*\))"   # open() with anything but a single argument (a mode, a file descriptor...)
+    r"|\.(?:write|writelines|unlink|remove|rmdir|rename|replace_file|truncate|system|popen|spawn\w*|kill)\s*\(")
+_JS_UNSAFE_RE = re.compile(
+    r"\b(?:require|import|process|eval|Function|globalThis|global|fetch|child_process|fs|Deno|Bun|WebSocket"
+    r"|XMLHttpRequest|constructor)\b")
+_HEREDOC_RUN_RE = re.compile(
+    r"(?:^|[;&|\n(]\s*)(?P<prog>[\w./\\-]+?)(?:\.exe)?\b[^\n|;&]*?<<-?\s*['\"]?(?P<tag>\w+)['\"]?[^\n]*\n(?P<body>.*?)(?:\n\s*(?P=tag)\b|\Z)",
+    re.DOTALL)
+_PIPED_RUN_RE = re.compile(
+    r"\|\s*(?:sudo\s+)?(?:bash|sh|zsh|dash|ksh|python[\d.]*|py|node|perl|ruby|php|pwsh|powershell)(?:\.exe)?\s*(?:-\s*)?(?:$|[;&|\n)])",
+    re.IGNORECASE)
+
+
+# Modules inline code must not reach, not even through a harmless one that imports them: uuid.os, random._os
+_PY_UNSAFE_MODULES = (frozenset(getattr(sys, "stdlib_module_names", ())) | {
+    "os", "posix", "nt", "posixpath", "ntpath", "io", "codecs", "subprocess", "shutil", "pathlib", "tempfile", "glob",
+    "socket", "ctypes", "importlib", "inspect", "types", "pickle", "marshal", "runpy", "threading", "multiprocessing",
+    "signal", "urllib", "http", "webbrowser", "linecache", "tokenize", "builtins",
+}) - _PY_SAFE_MODULES
+_PY_SITE_LOADERS = frozenset({"addsitedir", "addpackage", "execsitecustomize", "execusercustomize"})  # they run .pth code
+_PY_ATTR_RE = re.compile(r"\.\s*([A-Za-z_]\w*)")
+
+
+def _python_name_is_unsafe(name: str) -> bool:
+    private = name.startswith("_") and not name.startswith("__")  # dunders are judged by _PY_UNSAFE_RE
+    return private or name == "*" or name in _PY_UNSAFE_MODULES or name in _PY_SITE_LOADERS
+
+
+def _python_reaches_hidden_module(code: str) -> bool:
+    import ast
+    import warnings
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        # Not readable as Python (quotes lost while unwrapping): judged on its text
+        return any(_python_name_is_unsafe(n) for n in _PY_ATTR_RE.findall(code))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and _python_name_is_unsafe(node.attr):
+            return True
+        if isinstance(node, ast.ImportFrom) and any(_python_name_is_unsafe(a.name) for a in node.names):
+            return True
+    return False
+
+
+def _python_code_is_harmless(code: str) -> bool:
+    code = unicodedata.normalize("NFKC", code)  # as Python does with names: a look-alike `os` is `os`
+    if _PY_UNSAFE_RE.search(code) or _python_reaches_hidden_module(code):
+        return False
+    for m in _PY_IMPORT_RE.finditer(code):
+        names = (m.group(1) or m.group(2) or "").split(",")
+        for name in names:
+            root = name.strip().split(" as ")[0].strip().split(".")[0]
+            if root and root not in _PY_SAFE_MODULES:
+                return False
+    return True
+
+
+def _inline_code_verdict(lang: str, code: str) -> str:
+    """'' when inline code only computes or prints, else what makes it ask."""
+    if lang == "python":
+        return "" if _python_code_is_harmless(code) else "python"
+    if lang in ("node", "bun", "deno"):
+        return "" if not _JS_UNSAFE_RE.search(code) else lang
+    return lang
+
+
+def inline_code_risks(description: str) -> list[str]:
+    """["inline code execution (<language>)"] when a command runs code given on the command line, in a here-document
+    or through a pipe, unless that code visibly only computes or prints.
+
+    `python -c "__import__('shutil').rmtree('src')"`, `getattr(os, 'rem'+'ove')` or a rewrite of the guardrail's
+    own state cannot be recognised by name: what is not plainly harmless asks the user instead.
+    """
+    text = description or ""
+    if len(text) > 50000 or not re.search(r"(?i)python|\bpy\b|pypy|node|deno|\bbun\b|perl|ruby|php|rscript|lua|osascript|tclsh"
+                                           r"|groovy|julia|elixir|swift|\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b|pwsh|powershell", text):
+        return []
+    found: list[str] = []
+
+    def _add(lang: str) -> None:
+        tag = f"inline code execution ({lang})"
+        if lang and tag not in found:
+            found.append(tag)
+
+    for m in _HEREDOC_RUN_RE.finditer(text):
+        prog = os.path.basename(m.group("prog").replace("\\", "/")).lower()
+        kind = _INLINE_RUNNER_RE.match(prog)
+        if kind:
+            _add(_inline_code_verdict(kind.lastgroup or "other", m.group("body")))
+    if _PIPED_RUN_RE.search(text):
+        _add("piped to an interpreter")
+    for layer in unwrap_command_wrappers(text):
+        for seg in split_command_chain(layer):
+            toks = [t.strip("'\"") if len(t) < 3 or t[0] != t[-1] or t[0] not in "'\"" else t[1:-1] for t in _split_tokens(seg)]
+            if len(toks) < 2:
+                continue
+            prog = os.path.basename(toks[0].replace("\\", "/")).lower()
+            prog = prog[:-4] if prog.endswith(".exe") else prog
+            kind = _INLINE_RUNNER_RE.match(prog)
+            if not kind:
+                continue
+            lang = kind.lastgroup or "other"
+            if lang == "deno":
+                if toks[1].lower() == "eval":
+                    _add(_inline_code_verdict("deno", " ".join(toks[2:])))
+                continue
+            flag_rx = _INLINE_FLAGS[lang]
+            value_flags = _INLINE_VALUE_FLAGS[lang]
+            skip_value = False
+            for i, tok in enumerate(toks[1:], start=1):
+                if skip_value:
+                    skip_value = False
+                    continue
+                if flag_rx.match(tok):
+                    _add(_inline_code_verdict(lang, toks[i + 1] if i + 1 < len(toks) else ""))
+                    break
+                if not tok.startswith("-"):
+                    break  # a script file or module follows: not inline code
+                skip_value = tok in value_flags
+    return found
 
 
 # --- Output redirections ---
@@ -2518,6 +2849,52 @@ def output_redirect_targets(command: str) -> list[tuple[str, bool]]:
 
 
 _WRITE_WRAPPERS = {"sudo", "doas", "env", "nohup", "time", "command", "nice", "stdbuf"}
+_UNIQ_VALUE_FLAGS = ("-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars")
+
+
+def uniq_operands(args: list[str]) -> list[str]:
+    """INPUT and OUTPUT of `uniq ARGS`, without option values: in `uniq -f 2 in.txt` only in.txt is a file,
+    and it is read, not written."""
+    operands: list[str] = []
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a == "--":
+            continue
+        elif a.startswith("-") and a != "-":
+            skip = a in _UNIQ_VALUE_FLAGS
+        else:
+            operands.append(a)
+    return operands
+
+
+def output_option_targets(program: str, args: list[str]) -> list[str]:
+    """Files `sort` / `tree` write with -o, in every spelling: -o F, -oF, -ro F, --output=F, --outp F."""
+    with_value = "ktST" if program == "sort" else "LPIHT"
+    targets: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            option, eq, value = arg.partition("=")
+            if len(option) > 3 and "--output".startswith(option) or option == "--o" and program == "sort":
+                targets.append(value if eq else args[i] if i < len(args) else "")
+                i += not eq
+        elif arg.startswith("-"):
+            for pos, letter in enumerate(arg[1:], start=2):
+                if letter == "o" or letter in with_value:
+                    value = arg[pos:]
+                    if not value:
+                        value = args[i] if i < len(args) else ""
+                        i += 1
+                    if letter == "o":
+                        targets.append(value)
+                    break
+    return [t for t in targets if t]
 
 
 def write_targets(command: str) -> list[tuple[str, bool]]:
@@ -2567,6 +2944,15 @@ def write_targets(command: str) -> list[tuple[str, bool]]:
                 out.append((target, name in ("add-content", "ac") or "-append" in low))
         elif name == "dd":
             out += [(a[3:], False) for a in args if a.startswith("of=") and a[3:]]
+        elif name in ("sort", "tree"):
+            out += [(target, False) for target in output_option_targets(name, args)]
+        elif name == "find":
+            out += [(args[i + 1], False) for i, a in enumerate(low)
+                    if a in ("-fprint", "-fprint0", "-fprintf", "-fls") and i + 1 < len(args)]
+        elif name == "uniq":
+            operands = uniq_operands(args)
+            if len(operands) >= 2:
+                out.append((operands[1], False))
     seen: list[tuple[str, bool]] = []
     for item in out:
         if item not in seen and item[0].lower() not in _NULL_TARGETS:
@@ -2785,6 +3171,10 @@ def classify_capabilities(description: str) -> list[str]:
         if any(rx.search(layer) for layer in layers if layer):
             if cap_name not in caps:
                 caps.append(cap_name)
+    if "cap:secret_access" not in caps and not _EDIT_DESC_RE.match(description or "") and secret_path_mentions(description):
+        caps.append("cap:secret_access")  # `cat .en*`, `less ~/.kube/config`: taints the session like a .env read
+    if "cap:code_exec" not in caps and inline_code_risks(description):
+        caps.append("cap:code_exec")
     if not caps:
         caps.append("cap:read_only")
     return caps

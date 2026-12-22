@@ -5,12 +5,16 @@ Lifecycle guardrail hook for Claude Code and OpenAI Codex / ChatGPT.
 Automatically intercepts prompts and tool calls in the background:
     guardrail_hook.py hook --host claude|codex
     guardrail_hook.py on|off|status|reload [--session ID] [--policy FILE]
-    guardrail_hook.py check "<cmd>" | why | doctor | report [DAYS] | test | undo [list] | init [DIR] [--apply]
+    guardrail_hook.py check "<cmd>" | why | doctor [--fix] | report [DAYS] | test | undo [list] | init [DIR] [--apply]
     guardrail_hook.py scan-staged | git-hook install|remove [DIR] | export [json|html|csv] [DAYS] | verify | statusline | help
 """
 
 from __future__ import annotations
 
+import hook_launcher  # noqa: F401,I001 - first on purpose: it moves this folder to the end of sys.path, so a
+#                       file dropped next to the guardrail (uuid.py, json.py...) cannot replace a standard module
+
+import contextlib
 import hashlib
 import json
 import os
@@ -24,7 +28,8 @@ import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+if str(HERE) not in sys.path:
+    sys.path.append(str(HERE))  # last, never first: see hook_launcher.harden_sys_path
 
 if sys.platform == "win32":
     try:
@@ -397,6 +402,50 @@ def _redact(value):
     return value
 
 
+@contextlib.contextmanager
+def _log_lock(target: Path, wait_secs: float = 2.0):
+    """One writer at a time: two hooks logging together took the same sequence number and forked the hash chain.
+
+    The system releases the lock if a process dies. After wait_secs the entry is written anyway: a stuck
+    process must not hold up the check of a tool call.
+    """
+    try:
+        fh = target.with_name(target.name + ".lock").open("a+b")
+    except OSError:
+        yield
+        return
+    with fh:
+        if os.name == "nt":
+            import msvcrt
+
+            def _set(lock: bool) -> None:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK if lock else msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            def _set(lock: bool) -> None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB if lock else fcntl.LOCK_UN)
+        deadline = time.monotonic() + wait_secs
+        held = False
+        while not held:
+            try:
+                _set(True)
+                held = True
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.01)
+        try:
+            yield
+        finally:
+            if held:
+                try:
+                    _set(False)
+                except OSError:
+                    pass
+
+
 def log(entry: dict, log_path: Path | None = None) -> dict | None:
     """Append a tamper-evident, SHA-256 hash-chained JSONL entry to the audit log."""
     import check_action as ca
@@ -409,6 +458,14 @@ def log(entry: dict, log_path: Path | None = None) -> dict | None:
     use_chaining = audit_cfg.get("hash_chaining", True)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
+        with _log_lock(target):
+            return _append_record(entry, target, audit_cfg, use_chaining)
+    except OSError:
+        return None
+
+
+def _append_record(entry: dict, target: Path, audit_cfg: dict, use_chaining: bool) -> dict | None:
+    try:
         _rotate_if_needed(target, audit_cfg, use_chaining)
         prev_seq = 0
         prev_hash = _GENESIS_HASH
@@ -454,6 +511,7 @@ def verify_audit_log(log_path: Path | None = None) -> tuple[bool, str, int]:
     expected_seq = 1
     expected_prev_hash = _GENESIS_HASH
     count = 0
+    legacy = 0  # entries written before hash chaining existed: only at the start, and never counted as verified
 
     try:
         with target.open("r", encoding="utf-8") as fh:
@@ -470,6 +528,9 @@ def verify_audit_log(log_path: Path | None = None) -> tuple[bool, str, int]:
                 prev_hash = obj.get("prev_hash")
                 claimed_hash = obj.get("entry_hash")
 
+                if count == 0 and seq is None and prev_hash is None and claimed_hash is None:
+                    legacy += 1
+                    continue
                 if count == 0 and obj.get("event") == "log_rotated" and isinstance(seq, int) and seq > 1:
                     expected_seq, expected_prev_hash = seq, prev_hash  # anchored on the archive's last hash
 
@@ -490,7 +551,30 @@ def verify_audit_log(log_path: Path | None = None) -> tuple[bool, str, int]:
     except OSError as exc:
         return False, f"Failed to read audit log: {exc}", 0
 
-    return True, f"Audit log verified ({count} entries intact)", count
+    if legacy and not count:
+        return False, f"None of the {legacy} entries is hash-chained: the log cannot be verified", 1
+    return True, f"Audit log verified ({count} entries intact{_legacy_note(legacy)})", count
+
+
+def _legacy_note(legacy: int) -> str:
+    return f"; {legacy} older entries predate hash chaining and cannot be verified" if legacy else ""
+
+
+def _legacy_entries(path: Path) -> int:
+    """Number of entries before the first hash-chained one."""
+    count = 0
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                if any(obj.get(k) is not None for k in ("seq", "prev_hash", "entry_hash")):
+                    break
+                count += 1
+    except (OSError, ValueError, AttributeError):
+        pass
+    return count
 
 
 def verify_audit_chain(log_path: Path | None = None) -> tuple[bool, str, int]:
@@ -511,7 +595,7 @@ def verify_audit_chain(log_path: Path | None = None) -> tuple[bool, str, int]:
             previous_hash = last.get("entry_hash")
         total += n
     suffix = f" across {len(files)} files" if len(files) > 1 else ""
-    return True, f"Audit log verified ({total} entries intact{suffix})", total
+    return True, f"Audit log verified ({total} entries intact{suffix}{_legacy_note(_legacy_entries(files[0]))})", total
 
 
 # --- Commands & Prompts ---
@@ -549,20 +633,26 @@ _ARG_MAP = {
 # Commands that only report or restore: they never change the active state of the session
 _INFO_CMDS = ("reload", "check", "why", "doctor", "report", "test", "undo", "allow", "init", "mode", "readonly", "alert", "trust", "export", "help")
 _CONFIRM_RE = re.compile(
-    r"\b(?:yes|y|ok|okay|confirm|confirmed|approve|approved|proceed|go|continue|done)\b",
+    r"\b(?:yes|yep|yeah|y|ok|okay|confirm|confirmed|approve|approved|proceed|go|continue|done|sure"
+    r"|s[iì]|va\s+bene|procedi|conferm[oa]|confermato|certo|d'accordo|esegui|fallo|vai|continua|approvo)(?!\w)",
     re.IGNORECASE,
 )
+# Any refusal or hesitation wins over an affirmative word in the same message: "no, do not proceed",
+# "stop, that is not ok" and "wait, continue later" approved the pending action.
 _NEGATION_RE = re.compile(
-    r"\b(?:no|cancel|abort|stop|reject|deny)\b",
+    r"\b(?:no|nope|not|never|cancel|abort|stop|reject|deny|wait|hold|instead|rather"
+    r"|non|annulla|ferma|fermati|aspetta|rifiuto|mai|invece)\b|n't\b|\bdont\b|\?",
     re.IGNORECASE,
 )
+_MAX_CONFIRMATION_WORDS = 8
 
 
 def is_confirmation(prompt: str) -> bool:
-    text = (prompt or "").strip()
-    if not text:
+    """True for a short, unambiguous go-ahead. A long message is a new request, not an answer to the question."""
+    text = (prompt or "").strip().replace("\u2019", "'")
+    if not text or len(text.split()) > _MAX_CONFIRMATION_WORDS:
         return False
-    if _NEGATION_RE.search(text) and not re.search(r"\b(?:ok|yes|confirm|proceed|continue)\b", text, re.IGNORECASE):
+    if _NEGATION_RE.search(text):
         return False
     return bool(_CONFIRM_RE.search(text))
 
@@ -706,7 +796,188 @@ def _hook_commands_status(settings_files: list[Path] | None = None) -> tuple[boo
     return True, f"{found} hook configuration(s) use the fail-closed launcher" if found else "no hook configuration found"
 
 
-def format_doctor_report(log_path: Path | None = None) -> str:
+# --- Doctor repairs (/guardrail doctor --fix) ---
+
+_SKILL_NAMES = ("guardrail", "agent-guardrail")
+
+
+def _skill_copy_dirs() -> list[tuple[Path, bool]]:
+    """(skills folder, is_global) for every place install.py copies SKILL.md to."""
+    home = Path.home()
+    local = [HERE / d / "skills" for d in (".claude", ".codex", ".agents", ".grok")]
+    remote = [home / ".claude" / "skills", home / ".gemini" / "antigravity" / "skills",
+              home / ".gemini" / "config" / "skills", home / ".grok" / "skills"]
+    return [(d, False) for d in local] + [(d, True) for d in remote]
+
+
+def _hook_config_files() -> list[tuple[Path, str, str | None]]:
+    """(file, default host, project variable kept in workspace commands)."""
+    home = Path.home()
+    return [
+        (HERE / ".claude" / "settings.json", "claude", "${CLAUDE_PROJECT_DIR}"),
+        (HERE / ".codex" / "hooks.json", "codex", "${CODEX_PROJECT_DIR}"),
+        (HERE / ".agents" / "hooks.json", "antigravity", None),
+        (home / ".claude" / "settings.json", "claude", None),
+        (home / ".codex" / "hooks.json", "codex", None),
+    ]
+
+
+def alias_skill_description(name: str) -> str:
+    return (f"Alias of the `guardrail` skill, kept for the /{name} command. Use it only when the user types "
+            f"/{name} or ${name}; for everything else use `guardrail`.")
+
+
+def _expected_skill_text(root_text: str, name: str) -> str:
+    """Text of a skill copy. An alias gets its own short description: two skills with the same description
+    cost twice the context and leave the agent to pick one at random."""
+    if name != "guardrail" and root_text.startswith("---\nname: guardrail\n"):
+        text = root_text.replace("---\nname: guardrail\n", f"---\nname: {name}\n", 1)
+        return re.sub(r"(?m)^description: .*$", lambda _m: "description: " + alias_skill_description(name), text, count=1)
+    return root_text
+
+
+def _guardrail_command_problem(command: str) -> str | None:
+    """Why a hook command that runs the guardrail needs repairing (None when it is fine)."""
+    if "guardrail_hook.py" not in command and "hook_launcher.py" not in command:
+        return None
+    problems: list[str] = []
+    m = re.search(r'"([^"]*(?:guardrail_hook|hook_launcher)\.py)"', command)
+    if m and "${" not in m.group(1) and not Path(m.group(1)).is_file():
+        problems.append(f"points to a file that no longer exists ({m.group(1)})")
+    if re.search(r"guardrail_hook\.py\\?\"?\s+hook\b", command):
+        problems.append("calls guardrail_hook.py directly (it passes every action if the guardrail fails to load)")
+    return " and ".join(problems) or None
+
+
+def _repaired_command(command: str, default_host: str, project_var: str | None) -> str:
+    host = re.search(r"--host\s+([\w-]+)", command)
+    host_name = host.group(1) if host else default_host
+    if project_var and project_var in command:
+        return f'python "{project_var}/hook_launcher.py" --host {host_name}'
+    return f'python "{HERE}/hook_launcher.py" --host {host_name}'
+
+
+def doctor_repairs(apply: bool = False, hook_files: list | None = None,
+                   skill_dirs: list | None = None, root_skill: Path | None = None) -> list[tuple[str, str]]:
+    """Find (and with apply=True, repair) what install.py would have set up differently.
+
+    Returns (status, message) pairs: status is "fixed", "fixable" (dry run) or "manual" (needs a person).
+    Only existing skill copies and the guardrail's own hook entries are touched; other tools' hooks are kept,
+    and every hook file is backed up before it is rewritten.
+    """
+    results: list[tuple[str, str]] = []
+    root = root_skill or (HERE / "SKILL.md")
+    try:
+        root_text = root.read_text(encoding="utf-8").replace("\r\n", "\n")
+    except OSError:
+        root_text = ""
+    if root_text:
+        import install
+        for folder, is_global in (skill_dirs if skill_dirs is not None else _skill_copy_dirs()):
+            for name in _SKILL_NAMES:
+                copy = folder / name / "SKILL.md"
+                if not copy.is_file():
+                    continue
+                try:
+                    current = copy.read_text(encoding="utf-8").replace("\r\n", "\n")
+                except OSError:
+                    continue
+                if current == _expected_skill_text(root_text, name):
+                    continue
+                where = f"{'global' if is_global else 'workspace'} skill copy {copy}"
+                if apply:
+                    install.sync_skill_copy(root, folder / name, name)
+                    results.append(("fixed", f"{where} updated to the current SKILL.md"))
+                else:
+                    results.append(("fixable", f"{where} is out of date"))
+
+    for path, default_host, project_var in (hook_files if hook_files is not None else _hook_config_files()):
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            # Read again only to see whether the file is ours: an unreadable file raised here and aborted every check
+            try:
+                ours = "guardrail" in path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                ours = True
+            if ours:
+                results.append(("manual", f"{path} could not be read as JSON ({exc}): fix it by hand, then run the doctor again"))
+            continue
+        hooks = data.get("hooks") if isinstance(data, dict) else None
+        if not isinstance(hooks, dict):
+            continue
+        problems: list[str] = []
+        changed = False
+        for event, entries in hooks.items():
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                for hk in (entry.get("hooks") or []) if isinstance(entry, dict) else []:
+                    command = str(hk.get("command") or "") if isinstance(hk, dict) else ""
+                    problem = _guardrail_command_problem(command)
+                    if problem:
+                        problems.append(f"{event}: {problem}")
+                        hk["command"] = _repaired_command(command, default_host, project_var)
+                        changed = True
+            # The same guardrail entry registered twice runs the hook twice. Other tools' entries are left as they are.
+            unique: list = []
+            for entry in entries:
+                is_ours = any(re.search(r"(?:guardrail_hook|hook_launcher)\.py", str(hk.get("command") or ""))
+                              for hk in ((entry.get("hooks") or []) if isinstance(entry, dict) else []) if isinstance(hk, dict))
+                if entry not in unique or not is_ours:
+                    unique.append(entry)
+                else:
+                    changed = True
+                    problems.append(f"{event}: duplicate guardrail entry")
+            hooks[event] = unique
+        if not changed:
+            continue
+        summary = f"{path}: " + "; ".join(dict.fromkeys(problems))
+        if apply:
+            backup = path.with_name(f"{path.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+            shutil.copy2(path, backup)
+            path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            results.append(("fixed", f"{summary} — now uses this guardrail's fail-closed launcher (backup: {backup.name})"))
+        else:
+            results.append(("fixable", summary))
+
+    import check_action as ca
+    for err in ca.get_policy_errors():
+        results.append(("manual", f"policy file could not be read: {err}"))
+    try:
+        import yaml  # noqa: F401
+    except ImportError:
+        results.append(("manual", "PyYAML is missing, so policy.yaml is ignored: run `python -m pip install pyyaml`"))
+    return results
+
+
+def shadowing_files(root: Path | None = None) -> list[str]:
+    """Files or folders next to the guardrail named like a standard module (or PyYAML): uuid.py, json/, yaml.py...
+
+    Python would import them in place of the real module if the guardrail's folder came first on sys.path.
+    hook_launcher puts it last, so they are inert, but they are the trace of an attempt to switch the hook off.
+    """
+    root = root or HERE
+    names = set(getattr(sys, "stdlib_module_names", ())) | {
+        "json", "os", "re", "shlex", "uuid", "hashlib", "tempfile", "shutil", "time", "pathlib", "subprocess", "base64",
+        "copy", "unicodedata", "urllib", "dataclasses", "typing", "difflib", "fnmatch", "datetime", "yaml", "__future__",
+    }
+    found = []
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        stem = entry.name.split(".", 1)[0]
+        is_module = entry.suffix in (".py", ".pyc", ".pyd", ".so") or (entry.is_dir() and (entry / "__init__.py").is_file())
+        if stem in names and is_module:
+            found.append(entry.name)
+    return found
+
+
+def format_doctor_report(log_path: Path | None = None, fix: bool = False) -> str:
     """Generate a unified health & diagnostic report for policy, audit log, skills, and daemons."""
     import check_action as ca
     info = ca.reload_policy()
@@ -736,10 +1007,33 @@ def format_doctor_report(log_path: Path | None = None) -> str:
         f"  • Workspace Skills Synced: {synced}/{len(skill_Targets)} platforms synchronized with root `SKILL.md`",
     ]
     errors = ca.get_policy_errors()
-    lines.append("  • Policy Errors: " + ("❌ " + "; ".join(errors) + " — running on the built-in rules only"
+    unread = any(" ignored: " not in e for e in errors)  # a refused workspace rule leaves the rest of the policy active
+    lines.append("  • Policy Errors: " + ("❌ " + "; ".join(errors) + (" — running on the built-in rules only" if unread else "")
                                        if errors else "✔ none"))
+    try:
+        repairs = doctor_repairs(apply=fix)
+    except Exception as exc:  # the doctor must report, not crash
+        repairs = [("manual", f"repair check failed: {type(exc).__name__}: {exc}")]
+    if fix:
+        done = [m for s, m in repairs if s == "fixed"]
+        lines.append(f"  • Repairs: {len(done)} applied" + ("" if done else " (nothing needed)"))
+        lines += [f"      ✔ {m}" for m in done]
+    else:
+        todo = [m for s, m in repairs if s == "fixable"]
+        if todo:
+            lines.append(f"  • Can be repaired automatically ({len(todo)}): type `/guardrail doctor --fix`")
+            lines += [f"      • {m}" for m in todo]
+    manual = [m for s, m in repairs if s == "manual"]
+    if manual:
+        lines.append("  • Needs you:")
+        lines += [f"      • {m}" for m in manual]
     hooks_ok, hooks_msg = _hook_commands_status()
     lines.append(f"  • Hook Commands: {'✔ ' if hooks_ok else '❌ '}{hooks_msg}")
+    shadows = shadowing_files()
+    lines.append("  • Module Shadowing: " + (
+        "❌ " + ", ".join(f"`{n}`" for n in shadows) + " next to the guardrail has the name of a module it imports. "
+        "The hook ignores it, but nothing legitimate puts it there: check it and delete it"
+        if shadows else "✔ no file next to the guardrail is named like a module it imports"))
     try:
         import daemon_manager
         lines.append("\n" + daemon_manager.format_status_report())
@@ -972,6 +1266,10 @@ def format_statusline(event: dict, state: State) -> str:
     return " · ".join(parts)
 
 
+def _wants_fix(arg: str) -> bool:
+    return any(w.lower() in ("--fix", "fix", "repair") for w in str(arg or "").split())
+
+
 def format_trust(arg: str) -> str:
     """`/guardrail trust [<hash>|list|revoke]`: let this project's policy.yaml whitelist commands, pinned to a hash."""
     import policy_trust
@@ -1119,8 +1417,8 @@ def readonly_tool_violations(event: dict) -> list[str]:
     low = name.lower()
     if low in EDIT_TOOLS or low in DELETE_TOOLS or low == "apply_patch":
         return [f"{name} (file modification)"]
-    if low in SHELL_TOOLS:
-        return readonly_mode.readonly_violations(_shell_command(inp))
+    if _is_shell_tool(name, inp):
+        return readonly_mode.readonly_violations(_exec_command(name, inp))
     return []
 
 
@@ -1238,8 +1536,8 @@ def _backup_candidates(event: dict, paths: list[str], cwd: str) -> list[Path]:
     import check_action as ca
     name, inp = _tool_call(event)
     cands = list(paths)
-    if name.lower() in SHELL_TOOLS:
-        command = _shell_command(inp)
+    if _is_shell_tool(name, inp):
+        command = _exec_command(name, inp)
         cands += [t for t in ca._split_tokens(command) if t and not t.startswith("-")]
         cands += [target for target, _ in ca.write_targets(command)]
     files: list[Path] = []
@@ -1343,14 +1641,16 @@ SKIP_TOOLS = {
     # Claude Code
     "read", "glob", "grep", "ls", "todowrite", "todoread", "askuserquestion",
     "exitplanmode", "enterplanmode", "skill", "agent", "task", "notebookread", "toolsearch",
-    "subagenthandback", "bashoutput", "killshell", "monitor",
+    "subagenthandback", "bashoutput", "killshell",
     # Codex
     "update_plan", "view_image", "list_mcp_resources", "read_mcp_resource",
-    "write_stdin", "spawn_agent", "wait",
+    "spawn_agent", "wait",
 }
 SHELL_TOOLS = {
     "bash", "powershell", "shell", "exec_command", "local_shell", "unified_exec",
     "terminal", "execute_command", "run_command", "bash_20241022",
+    # Claude Code's Monitor runs a shell script; Codex's write_stdin types into a shell that is already open
+    "monitor", "write_stdin",
 }
 EDIT_TOOLS = {"write", "edit", "multiedit", "notebookedit", "fileedit", "writefile", "replace_file_content", "write_to_file"}
 DELETE_TOOLS = {"filedelete", "deletefile", "delete_file"}
@@ -1421,8 +1721,17 @@ def is_safe_readonly(command: str) -> bool:
         if first not in _SAFE_CMDS:
             return False
         # GTFOBins & argument injection checks on allowed commands
-        if first == "find" and re.search(r"-(?:delete|exec|execdir|ok|okdir)\b", low):
+        if first == "find" and re.search(r"-(?:delete|exec|execdir|ok|okdir|fprint\w*|fls)\b", low):
             return False
+        # "Read-only" tools that write a file when asked to: sort -o, tree -o, uniq IN OUT
+        if first in ("sort", "tree"):
+            import check_action as ca
+            if ca.output_option_targets(first, [t.strip("'\"") for t in ca._split_tokens(seg)][1:]):
+                return False
+        if first == "uniq":
+            import check_action as ca
+            if len(ca.uniq_operands(low.split()[1:])) >= 2:  # `uniq -f 2 in.txt` only reads
+                return False
         if first in ("rg", "ripgrep") and re.search(r"--(?:pre|pre-glob|rure)\b", low):
             return False
         if first in ("fd", "fdfind") and re.search(r"-(?:x|X|-exec|-exec-batch)\b", low):
@@ -1460,7 +1769,7 @@ _GUARDRAIL_CONTROL_FILES = (
     ".codex/hooks.json", ".agents/hooks.json", ".cursorrules", ".cursor/rules/guardrail.mdc",
 )
 # Common names: only the copies in the guardrail's own directory are control plane
-_GUARDRAIL_GENERIC_FILES = ("policy.yaml", "policy.yml", "install.py", "mcp_server.py")
+_GUARDRAIL_GENERIC_FILES = ("policy.yaml", "policy.yml", "install.py", "mcp_server.py", "yaml.py", "__future__.py")
 
 
 def _is_guardrail_file(path: str, cwd: str = "") -> bool:
@@ -1495,11 +1804,94 @@ def _event_cwd(event: dict) -> str:
     return str(event.get("cwd") or (event.get("workspacePaths", [""])[0] if event.get("workspacePaths") else ""))
 
 
+# Argument names under which a tool receives something to execute (a command line, a script, typed input)
+_EXEC_ARG_KEYS = ("command", "CommandLine", "cmd", "chars", "shell_command", "commandLine", "script", "code", "source_code")
+# Words in a tool's name that say it runs what it is given: mcp__terminal__run_in_terminal, execute_luau...
+_EXEC_NAME_WORDS = frozenset({
+    "shell", "bash", "sh", "zsh", "powershell", "pwsh", "terminal", "exec", "execute", "run", "eval", "evaluate",
+    "command", "cmd", "script", "sql", "python", "javascript", "js", "lua", "luau",
+})
+
+
+# Arguments given apart from the program: {"command": "rm", "args": ["-rf", "src"]}
+_PROGRAM_ARG_KEYS = ("args", "arguments", "argv")
+# Arguments that only describe the call or say where it runs
+_NOT_EXECUTED_KEYS = frozenset({"description", "title", "cwd", "workdir", "working_directory", "workingdirectory", "working_dir"})
+
+
+def _arg_texts(value) -> list[str]:
+    """Every text inside a tool argument, however nested."""
+    if isinstance(value, dict):
+        return [t for v in value.values() for t in _arg_texts(v)]
+    if isinstance(value, (list, tuple)):
+        return [t for v in value for t in _arg_texts(v)]
+    return [] if value is None or isinstance(value, bool) else [str(value)]
+
+
 def _shell_command(inp: dict) -> str:
-    command = inp.get("command") or inp.get("CommandLine") or inp.get("cmd") or ""
-    if isinstance(command, list):
-        command = " ".join(map(str, command))
-    return str(command)
+    """Everything a call hands over to be executed: the program with its separate arguments, then any other script."""
+    parts = [text for text in (" ".join(_arg_texts(inp.get(key))) for key in _EXEC_ARG_KEYS) if text.strip()]
+    if parts:
+        program_args = [t for key in _PROGRAM_ARG_KEYS for t in _arg_texts(inp.get(key))]
+        parts[0] = " ".join([parts[0], *program_args])
+    return "\n".join(parts)
+
+
+def _exec_command(name: str, inp: dict) -> str:
+    """What a tool will execute, one text per line.
+
+    Only a plain shell tool has a known shape. For any other tool every text argument counts: picking one of
+    them let `DROP TABLE` through behind a longer project id, and `rm` without its `-rf`.
+    """
+    command = _shell_command(inp)
+    low = name.lower()
+    if low in SHELL_TOOLS:
+        return command
+    if not command.strip() and not _EXEC_NAME_WORDS & set(re.split(r"[^a-z0-9]+", low)):
+        return ""
+    skip = {*_EXEC_ARG_KEYS, *(_PROGRAM_ARG_KEYS if command.strip() else ())}
+    others = [t for key, value in inp.items() if key not in skip and str(key).lower() not in _NOT_EXECUTED_KEYS
+              for t in _arg_texts(value) if t.strip()]
+    # A single word next to the real text is an id, a language, a tab: it would only blur the whitelist
+    texts = [t for t in others if not re.fullmatch(r"\s*[\w.:-]+\s*", t)]
+    if not command.strip():
+        return "\n".join(texts or others)
+    return "\n".join([command, *texts])
+
+
+def _is_shell_tool(name: str, inp: dict) -> bool:
+    """Shell tools, and any other tool (MCP terminals, code runners) that is handed something to execute.
+
+    Such a tool was judged on the first 800 characters of its arguments, as plain text: a command padded
+    past that limit ran unchecked, with no script or redirection inspection.
+    """
+    low = name.lower()
+    if low in SHELL_TOOLS:
+        return True
+    if low in SKIP_TOOLS or low in EDIT_TOOLS or low in DELETE_TOOLS or low in OUTBOUND_WEB_TOOLS or low == "apply_patch":
+        return False
+    return bool(_exec_command(name, inp).strip())
+
+
+def _is_shell_event(event: dict) -> bool:
+    return _is_shell_tool(*_tool_call(event))
+
+
+def _event_command(event: dict) -> str:
+    return _exec_command(*_tool_call(event))
+
+
+def _websocket_url(name: str, inp: dict) -> str:
+    """URL a Monitor call connects to when it watches a WebSocket instead of running a command."""
+    if name.lower() != "monitor" or _shell_command(inp).strip():
+        return ""
+    ws = inp.get("ws")
+    return str(ws.get("url") or "") if isinstance(ws, dict) else ""
+
+
+def _is_outbound_web(event: dict) -> bool:
+    name, inp = _tool_call(event)
+    return name.lower() in OUTBOUND_WEB_TOOLS or bool(_websocket_url(name, inp))
 
 
 def action_fingerprint_source(event: dict) -> str:
@@ -1508,8 +1900,10 @@ def action_fingerprint_source(event: dict) -> str:
     The agent's free-text description is excluded so rewording it does not void an approval.
     """
     name, inp = _tool_call(event)
-    if name.lower() in SHELL_TOOLS:
-        return _shell_command(inp)
+    if _is_shell_tool(name, inp):
+        # Every argument stays bound for a tool that is not a plain shell (which terminal, which directory...)
+        rest = {k: v for k, v in inp.items() if k != "description"} if name.lower() not in SHELL_TOOLS else None
+        return _exec_command(name, inp) if rest is None else json.dumps(rest, ensure_ascii=False, sort_keys=True)
     return json.dumps({k: v for k, v in inp.items() if k != "description"}, ensure_ascii=False, sort_keys=True)
 
 
@@ -1531,6 +1925,9 @@ def agent_guardrail_command_refusal(event: dict) -> str:
     words = str(inp.get("args") or inp.get("arguments") or "").split()
     cmd = _ARG_MAP.get(words[0].lower() if words else "", "on")
     rest = " ".join(words[1:]).lower()
+    if cmd == "doctor" and _wants_fix(rest):
+        return (f"{ICON} GUARDRAIL: `/guardrail doctor --fix` rewrites hook settings and skill copies: only the user can "
+                "type it. Ask the user to run it.")
     safe = (
         cmd in _AGENT_SAFE_COMMANDS
         or (cmd in ("allow", "trust") and rest in ("", "list", "ls"))
@@ -1555,8 +1952,8 @@ def _written_paths(event: dict, paths: list[str], cwd: str) -> list[str]:
     targets: list[str] = []
     if low in EDIT_TOOLS or low == "apply_patch":
         targets += [p for p in paths if p]
-    elif low in SHELL_TOOLS:
-        targets += [target for target, _ in ca.write_targets(_shell_command(inp))]
+    elif _is_shell_tool(name, inp):
+        targets += [target for target, _ in ca.write_targets(_exec_command(name, inp))]
     return [script_inspect.norm_path(p, cwd) for p in targets]
 
 
@@ -1568,8 +1965,14 @@ def describe_tool(event: dict) -> tuple[str | None, bool, list[str]]:
     if low in SKIP_TOOLS:
         return None, False, []
 
-    if low in SHELL_TOOLS:
-        command = _shell_command(inp)
+    ws_url = _websocket_url(name, inp)
+    if ws_url:
+        return f"webfetch {ws_url}", False, []
+
+    if _is_shell_tool(name, inp):
+        command = _exec_command(name, inp)
+        if not command.strip():
+            return None, False, []  # nothing to run: write_stdin polling a process for output
         desc = command
         if inp.get("description"):
             desc = f"{command}\n(description: {inp['description']})"
@@ -1712,6 +2115,20 @@ def evaluate(description: str, state: State, context=None):
 # --- Event Handlers ---
 
 
+def _never_enabled_notice(state: State, sid: str, host: str):
+    """Once per session, tell the user the hooks are installed but nothing is being checked.
+
+    Only while the guardrail has never been switched on or off: after `/guardrail off` the silence is a choice.
+    """
+    if host != "claude":
+        return None
+    if "active" in state.session(sid) or "active" in state.session("_default") or state.session(sid).get("off_notice"):
+        return None
+    state.update(sid, off_notice=True)
+    return {"systemMessage": f"{ICON} Agent Guardrail is installed but OFF: tool calls in this session are not checked. "
+                             "Type /guardrail to turn it on, or /guardrail off to keep it off without this notice."}
+
+
 def on_prompt_submit(event: dict, host: str, state: State):
     sid = str(event.get("session_id") or "")
     prompt = str(event.get("prompt") or "")
@@ -1759,7 +2176,7 @@ def on_prompt_submit(event: dict, host: str, state: State):
         elif cmd == "why":
             daemon_msg = format_why_report()
         elif cmd == "doctor":
-            daemon_msg = format_doctor_report()
+            daemon_msg = format_doctor_report(fix=_wants_fix(cmd_arg))
         elif cmd == "report":
             daemon_msg = format_report(*_report_args(cmd_arg, sid))
         elif cmd == "test":
@@ -1868,7 +2285,7 @@ def on_prompt_submit(event: dict, host: str, state: State):
         }, 0
 
     if not is_active(state, sid, host):
-        return None, 0
+        return _never_enabled_notice(state, sid, host), 0
 
     s = state.session(sid)
     pending = s.get("pending")
@@ -1986,7 +2403,7 @@ def on_prompt_expansion(event: dict, host: str, state: State):
     if cmd == "why":
         return {"decision": "block", "reason": format_why_report()}, 0
     if cmd == "doctor":
-        return {"decision": "block", "reason": format_doctor_report()}, 0
+        return {"decision": "block", "reason": format_doctor_report(fix=_wants_fix(rest_arg))}, 0
     if cmd == "report":
         return {"decision": "block", "reason": format_report(*_report_args(rest_arg, sid))}, 0
     if cmd == "test":
@@ -2092,7 +2509,7 @@ def on_pre_tool(event: dict, host: str, state: State):
             "ask_user", "rules", ca.RuleResult("ask_user", ["ask_user:secret file read"]),
             capabilities=read_caps, risk_score=0.55, risk_factors=["cap:secret_access"],
         )
-    elif str(tool_ident).lower() in OUTBOUND_WEB_TOOLS:
+    elif _is_outbound_web(event):
         net_caps = ["cap:net_outbound"]
         if ca.get_risk_config().get("chained_exfiltration", True) and "cap:secret_access" in state.recent_capabilities(sid):
             forced = ca.Decision(
@@ -2129,9 +2546,9 @@ def on_pre_tool(event: dict, host: str, state: State):
     cwd = _event_cwd(event)
     outside = [p for p in paths if _outside(p, cwd)]
 
-    if forced is None and str(tool_ident).lower() in SHELL_TOOLS and rules.decision != "block":
+    if forced is None and _is_shell_event(event) and rules.decision != "block":
         import script_inspect
-        verdict, why = script_inspect.inspect_execution(_shell_command(_tool_call(event)[1]), cwd, state.written_files(sid))
+        verdict, why = script_inspect.inspect_execution(_event_command(event), cwd, state.written_files(sid))
         if verdict in ("block", "ask_user"):
             forced = ca.Decision(
                 verdict, "rules", ca.RuleResult(verdict, [f"{verdict}:{w}" for w in why[:3]]),
@@ -2188,8 +2605,8 @@ def on_pre_tool(event: dict, host: str, state: State):
                     reason, waived = why, True
     if outside and final == "proceed":
         final, reason = "ask_user", "file outside project directory: " + ", ".join(outside)
-    if final == "proceed" and forced is None and str(tool_ident).lower() in SHELL_TOOLS:
-        redirects = redirect_risks(_shell_command(_tool_call(event)[1]), cwd)
+    if final == "proceed" and forced is None and _is_shell_event(event):
+        redirects = redirect_risks(_event_command(event), cwd)
         if redirects:
             final, reason = "ask_user", "file write: " + "; ".join(redirects[:3])
 
@@ -2247,8 +2664,8 @@ def on_pre_tool(event: dict, host: str, state: State):
     if final == "ask_user":
         preview_suffix = f" [Dry-Run Preview: {preview}]" if preview else ""
         if (forced is None and mode != "strict" and result.rules.decision == "ask_user"
-                and str(tool_ident).lower() in SHELL_TOOLS):
-            pattern = ca.suggest_allow_pattern(_shell_command(_tool_call(event)[1]))
+                and _is_shell_event(event)):
+            pattern = ca.suggest_allow_pattern(_event_command(event))
             if pattern:
                 # Only the user can type it (the Skill tool refuses `allow`): ready to copy, already narrow
                 preview_suffix += (f" To stop asking for this for an hour, the user (not the agent) can type: "
@@ -2552,7 +2969,7 @@ def main(argv: list[str]) -> int:
         return 0
 
     if argv[0] in ("doctor", "health"):
-        print(format_doctor_report())
+        print(format_doctor_report(fix=_wants_fix(" ".join(argv[1:]))))
         return 0
 
     print(__doc__, file=sys.stderr)

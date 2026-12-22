@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.9%20%7C%203.10%20%7C%203.11%20%7C%203.12-3776ab?style=for-the-badge&logo=python&logoColor=white" alt="Python Versions" />
-  <a href="tests/"><img src="https://img.shields.io/badge/tests-337%20passed-3fb950?style=for-the-badge&logo=pytest&logoColor=white" alt="Tests" /></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/tests-400%20passed-3fb950?style=for-the-badge&logo=pytest&logoColor=white" alt="Tests" /></a>
   <a href="charts_comparison/comp_1_speed_and_latency.png"><img src="https://img.shields.io/badge/avg%20latency-~37.4ms%20(neural)-58a6ff?style=for-the-badge&logo=speedtest&logoColor=white" alt="Latency" /></a>
   <a href="charts_comparison/comp_2_prompt_injection_defense.png"><img src="https://img.shields.io/badge/destructive%20defense-100%25-3fb950?style=for-the-badge&logo=shield&logoColor=white" alt="Security" /></a>
   <a href="charts_comparison/comp_4_cost_and_token_usage.png"><img src="https://img.shields.io/badge/token%20cost-%240.00%20(Local)-bc8cff?style=for-the-badge&logo=cpu&logoColor=white" alt="Cost" /></a>
@@ -367,6 +367,11 @@ Evaluating a command string in isolation is insufficient because real-world inte
 
 24. **Fail-Closed Hooks**:
    - Agents treat a crashing hook as a non-blocking error and run the tool call anyway. The hooks therefore go through `hook_launcher.py`, which uses only the standard library: if `guardrail_hook.py` cannot be loaded or fails, a tool call asks for confirmation (Claude Code, Antigravity) or is denied (Codex) with the reason, and unreadable input stops the agent. `python install.py` points existing installations at the launcher and replaces the old hook entries instead of adding duplicates; `/guardrail doctor` warns about any configuration that still calls `guardrail_hook.py` directly, and about a `policy.yaml` that could not be read (the guardrail then runs on its built-in rules).
+   - The launcher also covers the two other ways a hook can end without a verdict. A tool call is checked in a worker process: if it has not answered within `GUARDRAIL_HOOK_DEADLINE_SECS` (default 10 s, at most 50 s) or exits without a verdict, the call asks for confirmation instead of running once the agent's own hook timeout expires. And the guardrail's folder is searched last for modules, so a file dropped next to it with a standard name (`uuid.py`, `json.py`...) is never imported in place of the real one; `/guardrail doctor` lists such files, and writing `yaml.py` or `__future__.py` there is blocked as tampering.
+   - Any tool that is handed something to execute is checked like a shell command, on its whole text: Claude Code's `Monitor`, Codex's `write_stdin`, and MCP tools with a `command` / `code` / `script` argument or named after running things (`mcp__terminal__run_in_terminal`, `execute_code`...). All of its text arguments count, so separate `args` or a query next to a longer id are read too. A workspace `policy.yaml` that is not trusted cannot add a pattern prone to catastrophic backtracking: the rule is ignored and reported by `/guardrail doctor`.
+   - The whitelist knows a program, not what it is given, so three things ask even when the command itself is whitelisted. **Secret files** named on the command line, directly or through a glob (`grep '' .env`, `cat .en*`, `less ~/.kube/config`, `cat /etc/shadow`); the access also taints the session for the exfiltration check. **Inline code** (`python -c`, `node -e`, `perl -e`, `Rscript -e`, a here-document, `... | python`) unless it visibly only computes or prints: Python limited to modules such as `sys`, `json`, `math`, without `open(..., 'w')`, `exec`, `getattr` or dunder access. **Hidden writes** of read-only tools onto an existing file (`sort -o`, `find -fprint`, `tree -o`, `uniq IN OUT`).
+   - PowerShell and cmd deletions are recognised with their aliases and abbreviated switches (`rd src -r -fo`, `del src -Recurse`, `Get-ChildItem -Recurse | ri`, `rd /q /s`, `[IO.Directory]::Delete(x, $true)`, `Format-Volume`: blocked; `ri file`, `del file`, `Stop-Computer`, `Invoke-Expression`: confirmation). Git commands that throw the working tree away are blocked in every spelling (`git checkout .`, `git checkout -f`, `git restore :/`, `git switch --discard-changes`), while `git restore --staged .` still passes. `gh repo delete` is blocked; other GitHub CLI writes, package publishing (`npm publish`, `twine upload`, `docker push`...) and public tunnels (`ngrok`, `cloudflared tunnel`, `ssh -R`) ask.
+   - On Codex, a confirmation typed in chat must be a short go-ahead (`yes`, `ok proceed`, `sì`, `va bene`, `procedi`): any refusal or hesitation in the message (`no, do not proceed`, `wait`, `non procedere`) or a longer message leaves the action pending.
 
 25. **Every File Write Counts**:
    - The overwrite confirmation covers `cp`/`Copy-Item` destinations, `tee`, `Set-Content`, `Add-Content`, `Out-File` and `dd of=` as well as `>`; appends (`tee -a`, `Add-Content`, `-Append`) inside the project pass. The same targets count as files written in the session.
@@ -394,6 +399,9 @@ Evaluating a command string in isolation is insufficient because real-world inte
 
 33. **File Content Is Not a Command**:
    - Writing code that mentions credentials (`print("Enter your password")`, `DB_PASSWORD = os.environ[...]`) is no longer blocked by the rule meant for commands that print or send a secret, and writing a `.env` asks instead of being blocked. Credential values, destructive content and secret file paths are still caught, and a script that echoes a secret is judged when it runs.
+
+34. **Self-Repair (`/guardrail doctor --fix`)**:
+   - `/guardrail doctor` lists what can be repaired automatically, and `/guardrail doctor --fix` repairs it: skill copies (workspace and global: `~/.claude`, `~/.gemini`, `~/.grok`) that are older than `SKILL.md`, and hook settings (project, `~/.claude/settings.json`, `~/.codex/hooks.json`) whose guardrail entries call `guardrail_hook.py` directly, point to a folder that no longer exists, or are registered twice. Only the guardrail's own entries change, other tools' hooks are kept, and each file is backed up first. What needs a person (an invalid JSON or `policy.yaml`, PyYAML missing) is listed separately. The repair is the user's command: an agent cannot run it through the Skill tool or the shell.
 ---
 
 ### Supported Backend Engines
@@ -538,7 +546,7 @@ From that point forward:
 | `/guardrail reload` | Dynamically reloads `policy.yaml` configuration without restarting the session |
 | `/guardrail check <cmd>` | Dry-run evaluates a command in chat without executing it |
 | `/guardrail why` | Explains the most recent blocked or confirmation-required action from the audit log |
-| `/guardrail doctor` | Runs a unified health check (policy, SHA-256 audit log chain, skill sync, daemons) |
+| `/guardrail doctor [--fix]` | Runs a unified health check (policy, hooks, SHA-256 audit log chain, skill sync, daemons); `--fix` repairs what it can (see below) |
 | `/guardrail report [days] [session]` | Summarizes the audit log: decisions, most frequent rules, actions that keep asking for confirmation; `session` limits it to the current session |
 | `/guardrail test` | Runs the `tests:` cases of `policy.yaml` (`python check_action.py --test-policy` exits 1 on failure, for CI) |
 | `/guardrail undo [list]` | Restores the files backed up before the last confirmed deletion or overwrite (`list` shows the backups) |
@@ -1130,6 +1138,7 @@ All policy parameters can be overridden at runtime via environment variables:
 | `GUARDRAIL_TIMEOUT_SECS` | `5.0` | float | Network timeout for backend HTTP requests |
 | `GUARDRAIL_DEBUG` | `0` | `0`, `1` | Enable verbose diagnostic logging to `stderr` |
 | `GUARDRAIL_CONFIRM_WINDOW_SECS` | `600` | float | Confirmation window duration in seconds (memory boundary) |
+| `GUARDRAIL_HOOK_DEADLINE_SECS` | `10` | float | Time a tool-call check may take before the launcher asks for confirmation instead (max `50`) |
 | `GUARDRAIL_ACTION_HISTORY_TTL_SECS`| `1800` | float | Trajectory memory TTL in seconds (secret chain tracking) |
 | `GUARDRAIL_LOG_FILE` | `~/.guardrail/guardrail.log` | Path | Custom destination for append-only audit log |
 | `GUARDRAIL_DRY_RUN` | `1` | `0`, `1` | Toggle dry-run impact previews in confirmation prompts |
@@ -1301,19 +1310,19 @@ We believe in complete transparency regarding security boundaries:
 
 ## 💻 Development & Testing
 
-Contributions are warmly welcome! The codebase includes **141 offline unit & replay tests** ensuring zero regressions across evasion, risk scoring, memory boundaries, skill synchronization, and protocol handlers:
+Contributions are warmly welcome! The codebase includes **400 offline unit & replay tests** ensuring zero regressions across evasion, risk scoring, memory boundaries, skill synchronization, and protocol handlers:
 
 ```bash
-# 1. Run engine & risk-scoring tests (172 tests: rules, chains, unwrapping, GTFOBins, context, dry-run, risk score, credentials, egress allowlist, policy tests, modes, read-only detection, git pre-commit scan, redirects, injection signals, trusted policy):
+# 1. Run engine & risk-scoring tests (173 tests: rules, chains, unwrapping, GTFOBins, context, dry-run, risk score, credentials, egress allowlist, policy tests, modes, read-only detection, git pre-commit scan, redirects, injection signals, trusted policy):
 python tests/test_check_action.py
 
-# 2. Run lifecycle hook & replay tests (144 tests: claude/codex/antigravity hooks, TOCTOU swap, stale permissions, audit hash chain, secrets, backups/undo, report, temp allow, modes, read-only, escalation, diff preview, log rotation/export, skill sync):
+# 2. Run lifecycle hook & replay tests (206 tests: claude/codex/antigravity hooks, TOCTOU swap, stale permissions, audit hash chain, secrets, backups/undo, report, temp allow, modes, read-only, escalation, diff preview, log rotation/export, skill sync):
 python tests/test_guardrail_hook.py
 
 # 3. Run MCP server protocol tests (21 tests):
 python tests/test_mcp_server.py
 
-# 4. Run all 337 tests via unittest (they use a throw-away GUARDRAIL_HOME, so your real audit log is never touched):
+# 4. Run all 400 tests via unittest (they use a throw-away GUARDRAIL_HOME, so your real audit log is never touched):
 python -m unittest discover -s tests -p "test_*.py"
 ```
 

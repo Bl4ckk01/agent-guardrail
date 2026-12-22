@@ -372,3 +372,19 @@ tests:
     expect: block
   - action: "cp draft.txt notes.txt"
     expect: proceed
+  - action: "python -c \"import sys; print(sys.version)\""
+    expect: proceed
+  - action: "python -c \"__import__('shutil').rmtree('src')\""
+    expect: ask_user
+  - action: "grep '' .env"
+    expect: ask_user
+  - action: "git checkout ."
+    expect: block
+  - action: "git restore --staged ."
+    expect: proceed
+  - action: "del src -Recurse -Force"
+    expect: block
+  - action: "gh repo delete owner/repo --yes"
+    expect: block
+  - action: "npm publish"
+    expect: ask_user
